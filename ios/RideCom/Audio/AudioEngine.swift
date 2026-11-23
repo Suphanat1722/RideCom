@@ -27,6 +27,7 @@ final class AudioEngine {
 
     private var isRunning = false
     private(set) var preferBluetooth = true
+    private(set) var enableHardwareVp = false
     private(set) var currentRoute: AudioRouteKind = .speaker
 
     private var onCaptureFrame: ((AVAudioPCMBuffer) -> Void)?
@@ -46,12 +47,14 @@ final class AudioEngine {
 
     func start(
         preferBluetooth: Bool,
+        enableHardwareVp: Bool = false,
         onCaptureFrame: @escaping (AVAudioPCMBuffer) -> Void,
         onNeedPlaybackFrame: @escaping () -> AVAudioPCMBuffer,
         onRouteChanged: @escaping (AudioRouteKind) -> Void
     ) throws {
         guard !isRunning else { return }
         self.preferBluetooth = preferBluetooth
+        self.enableHardwareVp = enableHardwareVp
         self.onCaptureFrame = onCaptureFrame
         self.onNeedPlaybackFrame = onNeedPlaybackFrame
         self.onRouteChanged = onRouteChanged
@@ -70,6 +73,22 @@ final class AudioEngine {
 
         isRunning = true
         updateRouteState()
+    }
+
+    func setHardwareVoiceProcessing(_ enabled: Bool) {
+        guard enableHardwareVp != enabled else { return }
+        enableHardwareVp = enabled
+        guard isRunning else { return }
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        let isSpeaker = outputs.contains(where: { $0.portType == .builtInSpeaker })
+        // Keep VoiceProcessingIO enabled on built-in speaker for hardware AEC,
+        // but disable it on headsets when WindDsp is active so speech isn't double-suppressed.
+        let targetVp = enabled || isSpeaker
+        if engine.inputNode.isVoiceProcessingEnabled != targetVp {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+            try? startEngineGraph()
+        }
     }
 
     func switchRoute(preferBluetooth: Bool) {
@@ -124,7 +143,10 @@ final class AudioEngine {
 
     private func startEngineGraph() throws {
         let inputNode = engine.inputNode
-        try? inputNode.setVoiceProcessingEnabled(true)
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        let isSpeaker = outputs.contains(where: { $0.portType == .builtInSpeaker })
+        // Only enable Apple VoiceProcessingIO when WindDsp is OFF or when on Built-In Speaker (for AEC)
+        try? inputNode.setVoiceProcessingEnabled(enableHardwareVp || isSpeaker)
 
         if let existing = sourceNode {
             engine.detach(existing)

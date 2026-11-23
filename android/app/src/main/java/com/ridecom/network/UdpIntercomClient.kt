@@ -246,15 +246,38 @@ class UdpIntercomClient(
             val ifaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
             for (iface in ifaces) {
                 if (!iface.isUp || iface.isLoopback) continue
+                val ifName = iface.name.lowercase()
+                if (ifName.startsWith("rmnet") || ifName.startsWith("ccmni") || ifName.startsWith("dummy")) continue
                 for (ia in iface.interfaceAddresses) {
                     val addr = ia.address
                     if (addr is Inet4Address && !addr.isLoopbackAddress) {
                         ia.broadcast?.let { targets.add(it) }
+                        val rawBytes = addr.address
+                        val prefix = ia.networkPrefixLength.toInt()
+                        if (rawBytes.size == 4 && prefix in 8..30) {
+                            val ipInt = ((rawBytes[0].toInt() and 0xFF) shl 24) or
+                                ((rawBytes[1].toInt() and 0xFF) shl 16) or
+                                ((rawBytes[2].toInt() and 0xFF) shl 8) or
+                                (rawBytes[3].toInt() and 0xFF)
+                            val mask = (-1) shl (32 - prefix)
+                            val bcastInt = ipInt or mask.inv()
+                            val bcastBytes = byteArrayOf(
+                                ((bcastInt ushr 24) and 0xFF).toByte(),
+                                ((bcastInt ushr 16) and 0xFF).toByte(),
+                                ((bcastInt ushr 8) and 0xFF).toByte(),
+                                (bcastInt and 0xFF).toByte()
+                            )
+                            try { targets.add(InetAddress.getByAddress(bcastBytes)) } catch (_: Throwable) {}
+                        }
                         val ip = addr.hostAddress ?: continue
                         val parts = ip.split(".")
                         if (parts.size == 4) {
                             try {
                                 targets.add(InetAddress.getByName("${parts[0]}.${parts[1]}.${parts[2]}.255"))
+                                if (ip.startsWith("172.20.10.")) {
+                                    // iPhone Personal Hotspot uses 172.20.10.0/28 (broadcast 172.20.10.15, host 172.20.10.1)
+                                    targets.add(InetAddress.getByName("172.20.10.15"))
+                                }
                                 val gw = "${parts[0]}.${parts[1]}.${parts[2]}.1"
                                 if (gw != ip) targets.add(InetAddress.getByName(gw))
                             } catch (_: Throwable) {}

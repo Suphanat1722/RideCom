@@ -64,7 +64,7 @@ data class IntercomState(
     val audioRoute: AudioRoute = AudioRoute.SPEAKER,
     val preferBluetooth: Boolean = true,
     val audioCuesEnabled: Boolean = true,
-    val musicVolume: Float = 0.50f,
+    val musicVolume: Float = 0.85f,
     val appAudioSharing: Boolean = false,
     val appAudioActiveSignal: Boolean = false,
     val remoteMusicPlaying: Boolean = false,
@@ -78,6 +78,7 @@ class IntercomService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
 
     private var audioEngine: AudioEngine? = null
     private var udpClient: UdpIntercomClient? = null
@@ -240,9 +241,9 @@ class IntercomService : Service() {
             lastRemoteVoiceMs = 0L
             lastRemoteMusicMs = 0L
 
-            val vCodec = OpusCodec(current.bitrateKbps * 1000)
+            val vCodec = OpusCodec(current.bitrateKbps * 1000, isMusic = false)
             voiceCodec = vCodec
-            val mCodec = OpusCodec(36000).apply { setMusicMode(true) }
+            val mCodec = OpusCodec(40000, isMusic = true)
             musicCodec = mCodec
             val dsp = WindDsp(current.windMode)
             windDsp = dsp
@@ -627,7 +628,7 @@ class IntercomService : Service() {
     }
 
     fun setMusicVolume(vol: Float) {
-        val clamped = vol.coerceIn(0f, 1.0f)
+        val clamped = vol.coerceIn(0.05f, 1.50f)
         systemAudioSharer.volume = clamped
         prefs.musicVolume = clamped
         _state.update { it.copy(musicVolume = clamped) }
@@ -708,11 +709,19 @@ class IntercomService : Service() {
         }
         wifiLock = wm.createWifiLock(mode, "RideCom::LowLatencyWifiLock")
             .apply { acquire() }
+        try {
+            multicastLock = wm.createMulticastLock("RideCom::IntercomBroadcastLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Throwable) {}
     }
 
     private fun releaseLocks() {
+        try { if (multicastLock?.isHeld == true) multicastLock?.release() } catch (_: Throwable) {}
         try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Throwable) {}
         try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (_: Throwable) {}
+        multicastLock = null
         wakeLock = null
         wifiLock = null
     }

@@ -25,6 +25,7 @@ final class IntercomController: ObservableObject {
     @Published var windMode: WindMode = .cruise {
         didSet {
             windDsp.setMode(windMode)
+            audioEngine.setHardwareVoiceProcessing(windMode == .off)
             stateLock.lock()
             txWindMode = windMode
             stateLock.unlock()
@@ -68,10 +69,10 @@ final class IntercomController: ObservableObject {
     @Published var musicPlaying = false
     @Published var musicTrackTitle = ""
     @Published var remoteMusicPlaying = false
-    @Published var musicVolume: Float = 0.35 {
+    @Published var musicVolume: Float = 0.85 {
         didSet {
             musicSharer.volume = musicVolume
-            UserDefaults.standard.set(musicVolume, forKey: "ridecom_music_vol")
+            UserDefaults.standard.set(musicVolume, forKey: "ridecom_music_vol_v2")
         }
     }
 
@@ -134,8 +135,8 @@ final class IntercomController: ObservableObject {
         if ud.object(forKey: "ridecom_audio_cues") != nil {
             audioCuesEnabled = ud.bool(forKey: "ridecom_audio_cues")
         }
-        if ud.object(forKey: "ridecom_music_vol") != nil {
-            musicVolume = ud.float(forKey: "ridecom_music_vol")
+        if ud.object(forKey: "ridecom_music_vol_v2") != nil {
+            musicVolume = ud.float(forKey: "ridecom_music_vol_v2")
         }
 
         voxGate.thresholdDb = voxThresholdDb
@@ -178,9 +179,8 @@ final class IntercomController: ObservableObject {
         }
 
         do {
-            let vCodec = try OpusCodec(bitrateBps: bitrateKbps * 1000)
-            let mCodec = try OpusCodec(bitrateBps: 36000)
-            mCodec.setMusicMode(true)
+            let vCodec = try OpusCodec(bitrateBps: bitrateKbps * 1000, isMusic: false)
+            let mCodec = try OpusCodec(bitrateBps: 40000, isMusic: true)
             voiceCodec = vCodec
             musicCodec = mCodec
 
@@ -260,6 +260,7 @@ final class IntercomController: ObservableObject {
 
             try audioEngine.start(
                 preferBluetooth: preferBluetooth,
+                enableHardwareVp: windMode == .off,
                 onCaptureFrame: { [weak self] pcmBuffer in
                     self?.handleCapture(pcmBuffer)
                 },
@@ -335,9 +336,9 @@ final class IntercomController: ObservableObject {
         audioEngine.switchRoute(preferBluetooth: preferBluetooth)
     }
 
-    func loadMusic(url: URL) {
+    func loadMusic(url: URL, customTitle: String? = nil) {
         do {
-            try musicSharer.loadAndPlay(url: url)
+            try musicSharer.loadAndPlay(url: url, customTitle: customTitle)
             musicLoaded = musicSharer.isLoaded
             musicPlaying = musicSharer.isPlaying
             musicTrackTitle = musicSharer.trackTitle
@@ -537,35 +538,53 @@ final class IntercomController: ObservableObject {
         }
         wasPlayingRemoteVoice = hasRemoteVoice
 
-        // 2. Decode Remote Music Stream (PacketType.music) with Auto-Ducking
+        // 2. Decode Remote Music Stream (PacketType.music) with Smooth Fade & Auto-Ducking
         var hasRemoteMusic = false
         var remoteMusicSamples = [Float](repeating: 0, count: RideComProtocol.frameSamples)
         if let mCodec = musicCodec {
             switch musicJitterBuffer.pop() {
-            case let .frame(payload, _):
+            case let .frame(payload, flags):
                 consecutiveMusicPlc = 0
-                if let decoded = mCodec.decode(payload), let src = decoded.floatChannelData?[0] {
-                    hasRemoteMusic = true
-                    stateLock.lock()
-                    lastRemoteMusicMs = ProcessInfo.processInfo.systemUptime * 1000.0
-                    stateLock.unlock()
-                    for i in 0..<RideComProtocol.frameSamples { remoteMusicSamples[i] = src[i] }
+                if let decoded = mCodec.decode(payload) {
+                    if !wasPlayingRemoteMusic {
+                        AudioCueMixer.applyFade(decoded, fadeIn: true)
+                    }
+                    if (flags & RideComProtocol.flagTalkspurtEnd) != 0 {
+                        AudioCueMixer.applyFade(decoded, fadeIn: false)
+                    }
+                    if let src = decoded.floatChannelData?[0] {
+                        hasRemoteMusic = true
+                        stateLock.lock()
+                        lastRemoteMusicMs = ProcessInfo.processInfo.systemUptime * 1000.0
+                        stateLock.unlock()
+                        for i in 0..<RideComProtocol.frameSamples { remoteMusicSamples[i] = src[i] }
+                    }
                 }
             case let .fecRecovery(nextPayload):
                 consecutiveMusicPlc = 0
-                if let decoded = mCodec.decodeFec(nextPayload), let src = decoded.floatChannelData?[0] {
-                    hasRemoteMusic = true
-                    stateLock.lock()
-                    lastRemoteMusicMs = ProcessInfo.processInfo.systemUptime * 1000.0
-                    stateLock.unlock()
-                    for i in 0..<RideComProtocol.frameSamples { remoteMusicSamples[i] = src[i] }
+                if let decoded = mCodec.decodeFec(nextPayload) {
+                    if !wasPlayingRemoteMusic {
+                        AudioCueMixer.applyFade(decoded, fadeIn: true)
+                    }
+                    if let src = decoded.floatChannelData?[0] {
+                        hasRemoteMusic = true
+                        stateLock.lock()
+                        lastRemoteMusicMs = ProcessInfo.processInfo.systemUptime * 1000.0
+                        stateLock.unlock()
+                        for i in 0..<RideComProtocol.frameSamples { remoteMusicSamples[i] = src[i] }
+                    }
                 }
             case .missing:
                 if consecutiveMusicPlc < 3 {
                     consecutiveMusicPlc += 1
-                    if let decoded = mCodec.decodePlc(), let src = decoded.floatChannelData?[0] {
-                        hasRemoteMusic = true
-                        for i in 0..<RideComProtocol.frameSamples { remoteMusicSamples[i] = src[i] }
+                    if let decoded = mCodec.decodePlc() {
+                        if consecutiveMusicPlc >= 2 {
+                            AudioCueMixer.applyFade(decoded, fadeIn: false)
+                        }
+                        if let src = decoded.floatChannelData?[0] {
+                            hasRemoteMusic = true
+                            for i in 0..<RideComProtocol.frameSamples { remoteMusicSamples[i] = src[i] }
+                        }
                     }
                 }
             case .buffering:

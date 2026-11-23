@@ -23,8 +23,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ridecom.app
-        MARKETING_VERSION: "1.2.3"
-        CURRENT_PROJECT_VERSION: "16"
+        MARKETING_VERSION: "1.2.4"
+        CURRENT_PROJECT_VERSION: "17"
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1"
         GENERATE_INFOPLIST_FILE: NO
@@ -34,8 +34,8 @@ targets:
       path: RideCom/Info.plist
       properties:
         CFBundleDisplayName: RideCom
-        CFBundleShortVersionString: "1.2.3"
-        CFBundleVersion: "16"
+        CFBundleShortVersionString: "1.2.4"
+        CFBundleVersion: "17"
         UILaunchScreen: {}
         UIRequiredDeviceCapabilities:
           - arm64
@@ -44,6 +44,7 @@ targets:
         UIBackgroundModes:
           - audio
         NSMicrophoneUsageDescription: "RideCom uses your microphone and helmet Bluetooth headset for offline intercom."
+        NSAppleMusicUsageDescription: "RideCom accesses your on-device music library to share songs over the helmet intercom."
         NSLocalNetworkUsageDescription: "RideCom uses local Wi-Fi to discover and talk to your riding partner offline."
         NSBonjourServices:
           - _ridecom._udp

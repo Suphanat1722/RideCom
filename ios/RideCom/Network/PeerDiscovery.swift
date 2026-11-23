@@ -103,6 +103,7 @@ final class PeerDiscovery: ObservableObject {
         guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else { return nil }
         defer { freeifaddrs(ifaddr) }
 
+        var bridgeIp: String?
         var fallback: String?
         var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
         while let current = ptr {
@@ -115,15 +116,86 @@ final class PeerDiscovery: ObservableObject {
                 var hostBuffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                 if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostBuffer, socklen_t(hostBuffer.count), nil, 0, NI_NUMERICHOST) == 0 {
                     let ip = String(cString: hostBuffer)
-                    if name == "en0" || name.hasPrefix("bridge") {
+                    if name.hasPrefix("bridge") {
+                        bridgeIp = ip
+                    } else if name == "en0" {
                         return ip
+                    } else if !name.hasPrefix("pdp_ip") && !name.hasPrefix("utun") && fallback == nil {
+                        fallback = ip
                     }
-                    if fallback == nil { fallback = ip }
                 }
             }
             ptr = current.pointee.ifa_next
         }
-        return fallback
+        return bridgeIp ?? fallback
+    }
+
+    /// Computes exact subnet broadcast addresses (including iPhone Hotspot 172.20.10.15 /28 and Android /24)
+    /// plus gateway candidates so Zero-Touch Auto-Connect works in both Hotspot directions.
+    static func getBroadcastTargets() -> [String] {
+        var targets: [String] = []
+        func appendUnique(_ ip: String) {
+            if !ip.isEmpty && !targets.contains(ip) {
+                targets.append(ip)
+            }
+        }
+
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        if getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr {
+            defer { freeifaddrs(ifaddr) }
+            var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+            while let current = ptr {
+                let flags = Int32(current.pointee.ifa_flags)
+                let isUp = (flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING)
+                let isLoopback = (flags & IFF_LOOPBACK) != 0
+                if isUp && !isLoopback,
+                   let addr = current.pointee.ifa_addr,
+                   addr.pointee.sa_family == UInt8(AF_INET) {
+                    let name = String(cString: current.pointee.ifa_name)
+                    if name == "en0" || name.hasPrefix("bridge") {
+                        let sinAddr = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+                        var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                        var sinCopy = in_addr(s_addr: sinAddr)
+                        inet_ntop(AF_INET, &sinCopy, &ipBuf, socklen_t(INET_ADDRSTRLEN))
+                        let localIp = String(cString: ipBuf)
+
+                        if let maskPtr = current.pointee.ifa_netmask, maskPtr.pointee.sa_family == UInt8(AF_INET) {
+                            let maskAddr = maskPtr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr }
+                            let bcastAddr = sinAddr | (~maskAddr)
+                            var bcastIn = in_addr(s_addr: bcastAddr)
+                            var bcastBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                            if inet_ntop(AF_INET, &bcastIn, &bcastBuf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                                appendUnique(String(cString: bcastBuf))
+                            }
+                        }
+
+                        if (flags & IFF_BROADCAST) != 0,
+                           let dstPtr = current.pointee.ifa_dstaddr,
+                           dstPtr.pointee.sa_family == UInt8(AF_INET) {
+                            var dstIn = dstPtr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                            var dstBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                            if inet_ntop(AF_INET, &dstIn, &dstBuf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                                appendUnique(String(cString: dstBuf))
+                            }
+                        }
+
+                        let parts = localIp.split(separator: ".")
+                        if parts.count == 4 {
+                            appendUnique("\(parts[0]).\(parts[1]).\(parts[2]).255")
+                            if localIp.hasPrefix("172.20.10.") {
+                                appendUnique("172.20.10.15")
+                            }
+                            let gw = "\(parts[0]).\(parts[1]).\(parts[2]).1"
+                            if gw != localIp {
+                                appendUnique(gw)
+                            }
+                        }
+                    }
+                }
+                ptr = current.pointee.ifa_next
+            }
+        }
+        return targets
     }
 
     static func guessHotspotGateway(localIp: String?) -> String? {

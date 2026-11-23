@@ -150,7 +150,7 @@ public sealed class MainForm : Form
 
         var badge = new Label
         {
-            Text = "v1.2.3 • DUAL-STREAM 48kHz",
+            Text = "v1.2.4 • DUAL-STREAM 48kHz",
             Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
             ForeColor = NeonCyan,
             Location = new Point(250, y + 5),

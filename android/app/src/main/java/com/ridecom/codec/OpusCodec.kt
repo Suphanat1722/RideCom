@@ -6,14 +6,15 @@ import com.ridecom.protocol.RideComProtocol
  * Native C libopus (v1.5.2) JNI codec — zero ART JIT warmup, zero GC pauses,
  * ~0.2-0.4ms per 20ms frame on Galaxy A12 with hardware-accelerated In-Band FEC & PLC.
  */
-class OpusCodec(bitrateBps: Int = 24000) {
+class OpusCodec(bitrateBps: Int = 24000, isMusic: Boolean = false) {
     private val encodeLock = Any()
     private val decodeLock = Any()
 
     private var encoderHandle: Long = nativeCreateEncoder(
         RideComProtocol.SAMPLE_RATE,
         RideComProtocol.CHANNELS,
-        bitrateBps
+        bitrateBps,
+        isMusic
     )
     private var decoderHandle: Long = nativeCreateDecoder(
         RideComProtocol.SAMPLE_RATE,
@@ -22,7 +23,7 @@ class OpusCodec(bitrateBps: Int = 24000) {
 
     private val encodeScratch = ByteArray(1276)
     private var baseBitrateBps: Int = bitrateBps
-    private var isMusicMode: Boolean = false
+    private var isMusicMode: Boolean = isMusic
 
     fun setBitrate(bitrateBps: Int) {
         synchronized(encodeLock) {
@@ -113,7 +114,7 @@ class OpusCodec(bitrateBps: Int = 24000) {
         }
     }
 
-    private external fun nativeCreateEncoder(sampleRate: Int, channels: Int, bitrateBps: Int): Long
+    private external fun nativeCreateEncoder(sampleRate: Int, channels: Int, bitrateBps: Int, isMusic: Boolean): Long
     private external fun nativeDestroyEncoder(handle: Long)
     private external fun nativeSetBitrate(handle: Long, bitrateBps: Int)
     private external fun nativeSetMusicMode(handle: Long, musicMode: Boolean, voiceBitrateBps: Int)

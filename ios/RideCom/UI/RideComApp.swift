@@ -1,3 +1,4 @@
+import MediaPlayer
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -384,6 +385,7 @@ private struct ActiveCallView: View {
     @ObservedObject var controller: IntercomController
     let onOpenSettings: () -> Void
     @State private var showMusicPicker = false
+    @State private var showLibraryPicker = false
 
     private var normLevel: CGFloat {
         CGFloat(min(max((controller.inputLevelDb + 70) / 70, 0), 1))
@@ -647,20 +649,32 @@ private struct ActiveCallView: View {
                                 .font(.caption.weight(.heavy))
                                 .foregroundColor(.white)
                                 .lineLimit(1)
-                            Text(controller.musicLoaded ? "Dedicated music stream • Auto-ducks on voice" : "Pick MP3/M4A to listen together")
+                            Text(controller.musicLoaded ? "Dedicated 40kbps music stream • Auto-ducks on voice" : "Apple Music Library or Files (.mp3 / .m4a)")
                                 .font(.caption2)
                                 .foregroundColor(Theme.textMuted)
                         }
                         Spacer()
                         if !controller.musicLoaded {
-                            Button(action: { showMusicPicker = true }) {
-                                Text("PICK")
-                                    .font(.caption.weight(.black))
-                                    .foregroundColor(.black)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(Theme.cyan)
-                                    .cornerRadius(8)
+                            HStack(spacing: 6) {
+                                Button(action: { showLibraryPicker = true }) {
+                                    Text("LIBRARY")
+                                        .font(.system(size: 11, weight: .black))
+                                        .foregroundColor(.black)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(Theme.cyan)
+                                        .cornerRadius(8)
+                                }
+                                Button(action: { showMusicPicker = true }) {
+                                    Text("FILES")
+                                        .font(.system(size: 11, weight: .black))
+                                        .foregroundColor(Theme.cyan)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(Theme.cyan.opacity(0.16))
+                                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.cyan.opacity(0.55), lineWidth: 1))
+                                        .cornerRadius(8)
+                                }
                             }
                         } else {
                             HStack(spacing: 12) {
@@ -681,7 +695,7 @@ private struct ActiveCallView: View {
                             Text("Mix \(Int(controller.musicVolume * 100))%")
                                 .font(.caption2.bold())
                                 .foregroundColor(Theme.cyan)
-                            Slider(value: $controller.musicVolume, in: 0.05 ... 0.85)
+                            Slider(value: $controller.musicVolume, in: 0.10 ... 1.50)
                                 .tint(Theme.cyan)
                         }
                     }
@@ -726,6 +740,13 @@ private struct ActiveCallView: View {
         ) { result in
             if case let .success(urls) = result, let url = urls.first {
                 controller.loadMusic(url: url)
+            }
+        }
+        .sheet(isPresented: $showLibraryPicker) {
+            AppleMusicPickerView { url, title in
+                controller.loadMusic(url: url, customTitle: title)
+            } onProtectedItem: {
+                controller.errorMessage = "Selected Apple Music track is DRM-protected or in iCloud. Download an unprotected song or pick via FILES."
             }
         }
     }
@@ -861,13 +882,58 @@ private struct SettingsView: View {
                     }
                 }
 
-                Text("RideCom HUD v1.2.3 • Dual-Stream Music + Wind-Killer DSP")
+                Text("RideCom HUD v1.2.4 • Dual-Stream Music + Wind-Killer DSP")
                     .font(.caption2)
                     .foregroundColor(Theme.textMuted)
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.top, 12)
             }
             .padding(20)
+        }
+    }
+}
+
+private struct AppleMusicPickerView: UIViewControllerRepresentable {
+    let onPicked: (URL, String) -> Void
+    let onProtectedItem: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIViewController(context: Context) -> MPMediaPickerController {
+        let picker = MPMediaPickerController(mediaTypes: .music)
+        picker.allowsPickingMultipleItems = false
+        picker.showsCloudItems = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: MPMediaPickerController, context: Context) {}
+
+    final class Coordinator: NSObject, MPMediaPickerControllerDelegate {
+        let parent: AppleMusicPickerView
+
+        init(parent: AppleMusicPickerView) {
+            self.parent = parent
+        }
+
+        func mediaPicker(_ mediaPicker: MPMediaPickerController, didPickMediaItems mediaItemCollection: MPMediaItemCollection) {
+            parent.dismiss()
+            guard let item = mediaItemCollection.items.first else { return }
+            if let url = item.assetURL, !item.hasProtectedAsset {
+                let song = item.title ?? "Track"
+                let artist = item.artist ?? ""
+                let label = artist.isEmpty ? song : "\(song) • \(artist)"
+                parent.onPicked(url, label)
+            } else {
+                parent.onProtectedItem()
+            }
+        }
+
+        func mediaPickerDidCancel(_ mediaPicker: MPMediaPickerController) {
+            parent.dismiss()
         }
     }
 }

@@ -12,12 +12,13 @@ final class MusicSharer {
     private var accumulator: [Float] = []
     private var currentDuckGain: Float = 1.0
     private var lastSpeechMs: Double = 0.0
+    private var prevSample16k: Float = 0.0
     private var securityScopedUrl: URL?
 
     private(set) var isLoaded: Bool = false
     private(set) var isPlaying: Bool = false
     private(set) var trackTitle: String = ""
-    var volume: Float = 0.35
+    var volume: Float = 0.85
 
     init() {
         self.canonicalFormat = AVAudioFormat(
@@ -26,7 +27,7 @@ final class MusicSharer {
         )!
     }
 
-    func loadAndPlay(url: URL) throws {
+    func loadAndPlay(url: URL, customTitle: String? = nil) throws {
         stop()
 
         let accessed = url.startAccessingSecurityScopedResource()
@@ -45,10 +46,12 @@ final class MusicSharer {
         audioFile = file
         converter = conv
         accumulator.removeAll(keepingCapacity: true)
-        trackTitle = url.deletingPathExtension().lastPathComponent
+        let fallbackTitle = url.deletingPathExtension().lastPathComponent
+        trackTitle = (customTitle?.isEmpty == false) ? customTitle! : fallbackTitle
         isLoaded = true
         isPlaying = true
         currentDuckGain = 1.0
+        prevSample16k = 0.0
         lock.unlock()
     }
 
@@ -128,25 +131,45 @@ final class MusicSharer {
         if voiceActive {
             lastSpeechMs = nowMs
         }
-        let shouldDuck = (nowMs - lastSpeechMs) <= 750.0
-        let targetDuck: Float = shouldDuck ? 0.15 : 1.0
-        let alpha: Float = targetDuck < currentDuckGain ? 0.45 : 0.05
+        let shouldDuck = (nowMs - lastSpeechMs) <= 650.0
+        let targetDuck: Float = shouldDuck ? 0.25 : 1.0
+        let alpha: Float = targetDuck < currentDuckGain ? 0.35 : 0.06
         currentDuckGain += (targetDuck - currentDuckGain) * alpha
 
-        let gain = min(max(volume, 0.0), 0.85) * currentDuckGain
+        let gain = min(max(volume, 0.05), 1.50) * currentDuckGain
         var out = [Float](repeating: 0, count: frameLen)
+        var prev = prevSample16k
         for i in 0..<frameLen {
-            out[i] = max(-1.0, min(1.0, accumulator[i] * gain))
+            let s = accumulator[i]
+            // High-shelf treble presence enhancer (+3.2dB above 3.8kHz @ 16kHz)
+            let highDiff = s - prev
+            prev = s
+            let crisp = (s + 0.28 * highDiff) * gain
+            out[i] = Self.softLimit(crisp)
         }
+        prevSample16k = prev
         accumulator.removeFirst(frameLen)
         return out
+    }
+
+    @inline(__always)
+    static func softLimit(_ x: Float) -> Float {
+        let clamped: Float
+        if x > 0.855 {
+            clamped = 0.855 + (x - 0.855) * 0.25
+        } else if x < -0.855 {
+            clamped = -0.855 + (x + 0.855) * 0.25
+        } else {
+            clamped = x
+        }
+        return max(-1.0, min(1.0, clamped))
     }
 
     static func mix(_ music: [Float], into buffer: AVAudioPCMBuffer) {
         guard let dst = buffer.floatChannelData?[0] else { return }
         let count = min(Int(buffer.frameLength), music.count)
         for i in 0..<count {
-            dst[i] = max(-1.0, min(1.0, dst[i] + music[i]))
+            dst[i] = softLimit(dst[i] + music[i])
         }
     }
 }

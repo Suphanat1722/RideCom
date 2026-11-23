@@ -44,6 +44,6 @@ class RideComPrefs(context: Context) {
         set(value) = prefs.edit().putBoolean("audio_cues_enabled", value).apply()
 
     var musicVolume: Float
-        get() = prefs.getFloat("music_volume", 0.35f)
-        set(value) = prefs.edit().putFloat("music_volume", value).apply()
+        get() = prefs.getFloat("music_volume_v2", 0.85f)
+        set(value) = prefs.edit().putFloat("music_volume_v2", value).apply()
 }

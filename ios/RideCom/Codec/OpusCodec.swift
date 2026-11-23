@@ -19,7 +19,7 @@ final class OpusCodec {
     private var baseBitrateBps: Int32
     private var isMusicMode: Bool = false
 
-    init(bitrateBps: Int = 24000) throws {
+    init(bitrateBps: Int = 24000, isMusic: Bool = false) throws {
         guard let fmt = AVAudioFormat(
             standardFormatWithSampleRate: RideComProtocol.sampleRate,
             channels: RideComProtocol.channels
@@ -28,18 +28,20 @@ final class OpusCodec {
         }
         self.format = fmt
         self.baseBitrateBps = Int32(min(max(bitrateBps, 12000), 48000))
+        self.isMusicMode = isMusic
 
         var encErr: Int32 = 0
+        let appMode: Int32 = isMusic ? 2049 : 2048 // OPUS_APPLICATION_AUDIO (2049) vs OPUS_APPLICATION_VOIP (2048)
         guard let enc = opus_encoder_create(
             Int32(RideComProtocol.sampleRate),
             Int32(RideComProtocol.channels),
-            2048, // OPUS_APPLICATION_VOIP
+            appMode,
             &encErr
         ), encErr == 0 else {
             throw NSError(domain: "RideCom.OpusCodec", code: Int(encErr), userInfo: [NSLocalizedDescriptionKey: "Failed to create Opus encoder"])
         }
         self.encoder = enc
-        ridecom_opus_configure_encoder(enc, self.baseBitrateBps, 0)
+        ridecom_opus_configure_encoder(enc, self.baseBitrateBps, isMusic ? 1 : 0)
 
         var decErr: Int32 = 0
         guard let dec = opus_decoder_create(

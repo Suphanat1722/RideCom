@@ -1114,12 +1114,12 @@ private fun ActiveCallScreen(
                             color = NeonCyan,
                             fontWeight = FontWeight.Bold,
                             fontSize = 11.sp,
-                            modifier = Modifier.width(58.dp)
+                            modifier = Modifier.width(64.dp)
                         )
                         Slider(
                             value = state.musicVolume,
                             onValueChange = { IntercomService.instance?.setMusicVolume(it) },
-                            valueRange = 0.05f..1.0f,
+                            valueRange = 0.10f..1.50f,
                             colors = SliderDefaults.colors(
                                 thumbColor = NeonCyan,
                                 activeTrackColor = NeonCyan,
@@ -1354,7 +1354,7 @@ private fun SettingsScreen(
 
         Spacer(Modifier.height(8.dp))
         Text(
-            "RideCom HUD v1.2.3 • Dual-Stream 48kHz Music + Wind-Killer DSP",
+            "RideCom HUD v1.2.4 • Dual-Stream 48kHz Music + Wind-Killer DSP",
             color = TextMuted,
             fontSize = 11.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally)

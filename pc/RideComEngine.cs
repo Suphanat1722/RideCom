@@ -995,8 +995,25 @@ public sealed class RideComEngine : IDisposable
                     if (ua.Address.AddressFamily == AddressFamily.InterNetwork)
                     {
                         var bytes = ua.Address.GetAddressBytes();
+                        var maskBytes = ua.IPv4Mask?.GetAddressBytes();
+                        if (maskBytes != null && maskBytes.Length == 4)
+                        {
+                            var subnetBcast = new IPAddress(new byte[]
+                            {
+                                (byte)(bytes[0] | ~maskBytes[0]),
+                                (byte)(bytes[1] | ~maskBytes[1]),
+                                (byte)(bytes[2] | ~maskBytes[2]),
+                                (byte)(bytes[3] | ~maskBytes[3])
+                            });
+                            list.Add(new IPEndPoint(subnetBcast, RideComProtocol.DefaultPort));
+                        }
                         var bcast = new IPAddress(new byte[] { bytes[0], bytes[1], bytes[2], 255 });
                         list.Add(new IPEndPoint(bcast, RideComProtocol.DefaultPort));
+                        if (bytes[3] != 1)
+                        {
+                            var gw = new IPAddress(new byte[] { bytes[0], bytes[1], bytes[2], 1 });
+                            list.Add(new IPEndPoint(gw, RideComProtocol.DefaultPort));
+                        }
                     }
                 }
             }

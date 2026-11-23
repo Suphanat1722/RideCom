@@ -38,8 +38,10 @@ class SystemAudioSharer {
     private var consecutiveSilentFrames = 0
     private var lastSample: Short = 0
 
-    // 1-pole anti-aliasing low-pass filter state for 48kHz -> 16kHz decimation
-    private var lpState: Float = 0f
+    // 2nd-order Butterworth anti-aliasing Biquad LPF (fc=7.3kHz @ 48kHz) + 16kHz High-Shelf Air Enhancer
+    private var bqZ1: Float = 0f
+    private var bqZ2: Float = 0f
+    private var prev16kSample: Float = 0f
 
     private var mediaProjection: MediaProjection? = null
     private var projectionCallback: MediaProjection.Callback? = null
@@ -50,7 +52,7 @@ class SystemAudioSharer {
         private set
     @Volatile var isReceivingAudio: Boolean = false
         private set
-    @Volatile var volume: Float = 0.50f
+    @Volatile var volume: Float = 0.85f
 
     private var currentDuckGain: Float = 1.0f
     private var lastSpeechMs: Long = 0L
@@ -101,7 +103,9 @@ class SystemAudioSharer {
                 consecutiveUnderruns = 0
                 consecutiveSilentFrames = 0
                 lastSample = 0
-                lpState = 0f
+                bqZ1 = 0f
+                bqZ2 = 0f
+                prev16kSample = 0f
             }
 
             mediaProjection = projection
@@ -212,28 +216,39 @@ class SystemAudioSharer {
             return n
         }
 
-        // Anti-aliasing low-pass filter (~6.8 kHz cutoff @ 48 kHz) + 3:1 decimation
+        // 2nd-order Butterworth anti-aliasing Biquad LPF (fs=48kHz, fc=7300Hz, Q=0.80)
+        // Keeps passband 0-6.5kHz flat while rejecting >8kHz aliasing, followed by a
+        // +3.2dB High-Shelf Treble Air Enhancer at 16kHz so shared music sounds crisp and open.
         var outIdx = 0
         var frameIdx = 0
-        var lp = lpState
+        var z1 = bqZ1
+        var z2 = bqZ2
+        var prev16k = prev16kSample
         while (frameIdx + decimation <= totalFrames && outIdx < out16k.size) {
-            var accum = 0f
+            var filtered = 0f
             for (d in 0 until decimation) {
                 val base = (frameIdx + d) * channels
+                // Equal-power stereo-to-mono sum (0.65f recovers -2.3dB of stereo side energy)
                 val mono = if (channels == 2) {
-                    (raw[base].toInt() + raw[base + 1].toInt()) * 0.5f
+                    (raw[base].toInt() + raw[base + 1].toInt()) * 0.65f
                 } else {
                     raw[base].toFloat()
                 }
-                // Smooth 1-pole low-pass before decimation prevents high-frequency aliasing hiss
-                lp += 0.48f * (mono - lp)
-                accum += lp
+                val y = 0.1399810f * mono + z1
+                z1 = 0.2799620f * mono - (-0.7642278f) * y + z2
+                z2 = 0.1399810f * mono - 0.3241517f * y
+                filtered = y
             }
-            val avg = (accum / decimation).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-            out16k[outIdx++] = avg.toShort()
+            // High-shelf treble presence enhancer (+3.2dB above 3.8kHz @ 16kHz)
+            val highDiff = filtered - prev16k
+            prev16k = filtered
+            val crisp = filtered + 0.28f * highDiff
+            out16k[outIdx++] = softLimitPcm16(crisp.toInt())
             frameIdx += decimation
         }
-        lpState = lp
+        bqZ1 = z1
+        bqZ2 = z2
+        prev16kSample = prev16k
         return outIdx
     }
 
@@ -330,11 +345,11 @@ class SystemAudioSharer {
         val alpha = if (targetDuck < currentDuckGain) 0.35f else 0.06f
         currentDuckGain += (targetDuck - currentDuckGain) * alpha
 
-        // Headroom-safe gain (max 0.92f) prevents digital clipping distortion on loud Spotify masters
-        val gain = (volume.coerceIn(0.05f, 1.0f) * 0.92f) * currentDuckGain
+        // Supports up to 150% (1.50f) boost with soft-knee limiting so quiet YouTube videos play loud & clear
+        val gain = volume.coerceIn(0.05f, 1.50f) * currentDuckGain
         var peakAbs = 0
         for (i in out.indices) {
-            val v = (out[i] * gain).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            val v = softLimitPcm16((out[i] * gain).toInt())
             out[i] = v
             val a = kotlin.math.abs(v.toInt())
             if (a > peakAbs) peakAbs = a
@@ -377,7 +392,9 @@ class SystemAudioSharer {
             consecutiveUnderruns = 0
             consecutiveSilentFrames = 0
             lastSample = 0
-            lpState = 0f
+            bqZ1 = 0f
+            bqZ2 = 0f
+            prev16kSample = 0f
         }
         currentDuckGain = 1.0f
         lastSpeechMs = 0L
@@ -385,16 +402,20 @@ class SystemAudioSharer {
     }
 
     companion object {
+        fun softLimitPcm16(sample: Int): Short {
+            val clamped = when {
+                sample > 28000 -> 28000 + ((sample - 28000) / 4)
+                sample < -28000 -> -28000 + ((sample + 28000) / 4)
+                else -> sample
+            }
+            return clamped.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+        }
+
         fun mixInto(target: ShortArray, music: ShortArray) {
             for (i in target.indices) {
                 // Soft-knee saturating mixer prevents harsh clipping when voice + music peak together
                 val sum = target[i].toInt() + music[i].toInt()
-                val clamped = when {
-                    sum > 29000 -> 29000 + ((sum - 29000) / 4)
-                    sum < -29000 -> -29000 + ((sum + 29000) / 4)
-                    else -> sum
-                }
-                target[i] = clamped.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                target[i] = softLimitPcm16(sum)
             }
         }
     }

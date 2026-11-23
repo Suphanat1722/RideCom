@@ -11,16 +11,25 @@ Java_com_ridecom_codec_OpusCodec_nativeCreateEncoder(
     jobject,
     jint sampleRate,
     jint channels,
-    jint bitrateBps
+    jint bitrateBps,
+    jboolean isMusic
 ) {
     int err = OPUS_OK;
-    OpusEncoder* enc = opus_encoder_create(sampleRate, channels, OPUS_APPLICATION_VOIP, &err);
+    const int app = isMusic ? OPUS_APPLICATION_AUDIO : OPUS_APPLICATION_VOIP;
+    OpusEncoder* enc = opus_encoder_create(sampleRate, channels, app, &err);
     if (err != OPUS_OK || enc == nullptr) {
         return 0L;
     }
-    opus_encoder_ctl(enc, OPUS_SET_BITRATE(bitrateBps));
-    opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(5));
-    opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
+    if (isMusic) {
+        opus_encoder_ctl(enc, OPUS_SET_BITRATE(40000));
+        opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(7));
+        opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
+        opus_encoder_ctl(enc, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_WIDEBAND));
+    } else {
+        opus_encoder_ctl(enc, OPUS_SET_BITRATE(bitrateBps));
+        opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(5));
+        opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
+    }
     opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC(1));
     opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(20));
     opus_encoder_ctl(enc, OPUS_SET_DTX(0));
@@ -61,9 +70,10 @@ Java_com_ridecom_codec_OpusCodec_nativeSetMusicMode(
     if (handle != 0L) {
         auto* enc = reinterpret_cast<OpusEncoder*>(handle);
         if (musicMode) {
-            opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_AUTO));
-            opus_encoder_ctl(enc, OPUS_SET_BITRATE(36000));
-            opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(6));
+            opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
+            opus_encoder_ctl(enc, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_WIDEBAND));
+            opus_encoder_ctl(enc, OPUS_SET_BITRATE(40000));
+            opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(7));
         } else {
             opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
             opus_encoder_ctl(enc, OPUS_SET_BITRATE(voiceBitrateBps));

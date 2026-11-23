@@ -318,22 +318,17 @@ final class UdpIntercomManager {
             if let ip = currentPeerIp, !ip.isEmpty {
                 sendControl(type: .hello, payload: helloData)
             }
-            // Zero-Touch Broadcast Auto-Connect across active Wi-Fi/Hotspot subnet
-            if let localIp = PeerDiscovery.getLocalWifiIp() {
-                let parts = localIp.split(separator: ".")
-                if parts.count == 4 {
-                    let bcast = "\(parts[0]).\(parts[1]).\(parts[2]).255"
-                    let gw = "\(parts[0]).\(parts[1]).\(parts[2]).1"
-                    let pkt = RideComPacket(
-                        type: .hello,
-                        senderId: senderId,
-                        timestampMs: currentUptimeMs32(),
-                        payload: helloData
-                    ).encode()
-                    sendRaw(pkt, toIp: bcast, port: port, fd: fd)
-                    if gw != localIp && gw != currentPeerIp {
-                        sendRaw(pkt, toIp: gw, port: currentPeerPort, fd: fd)
-                    }
+            // Zero-Touch Broadcast Auto-Connect across active Wi-Fi/Hotspot subnet (supports iPhone /28 & Android /24)
+            let targets = PeerDiscovery.getBroadcastTargets()
+            if !targets.isEmpty {
+                let pkt = RideComPacket(
+                    type: .hello,
+                    senderId: senderId,
+                    timestampMs: currentUptimeMs32(),
+                    payload: helloData
+                ).encode()
+                for targetIp in targets where targetIp != currentPeerIp {
+                    sendRaw(pkt, toIp: targetIp, port: port, fd: fd)
                 }
             }
         } else if currentPeerIp != nil {
