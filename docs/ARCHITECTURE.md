@@ -130,6 +130,7 @@ All multi-byte integers are **Big-Endian (Network Byte Order)**.
   - Bit 0: `VOICE_ACTIVE` (1 = speech, 0 = silence/VOX closed)
   - Bit 1: `PTT_ACTIVE` (1 = push-to-talk held)
   - Bit 2: `FEC_PRESENT` (hint)
+  - Bit 3: `TALKSPURT_END` (1 = end of talkspurt / VOX closing marker for instant jitter-buffer re-arm)
 
 ### 4.3 Adaptive Jitter Buffer
 - Ring buffer indexed by `Sequence (uint16)` (wrap-around safe).

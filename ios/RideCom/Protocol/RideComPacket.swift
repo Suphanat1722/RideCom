@@ -16,6 +16,35 @@ enum RideComProtocol {
     static let flagVoiceActive: UInt8 = 1 << 0
     static let flagPttActive: UInt8 = 1 << 1
     static let flagFecPresent: UInt8 = 1 << 2
+    static let flagTalkspurtEnd: UInt8 = 1 << 3
+
+    static func packDualFrame(current: Data, previous: Data?) -> (Data, Bool) {
+        guard let prev = previous, !prev.isEmpty, current.count + prev.count + 2 <= 1200 else {
+            return (current, false)
+        }
+        var out = Data(capacity: 2 + current.count + prev.count)
+        let len = UInt16(current.count & 0xFFFF)
+        out.append(UInt8((len >> 8) & 0xFF))
+        out.append(UInt8(len & 0xFF))
+        out.append(current)
+        out.append(prev)
+        return (out, true)
+    }
+
+    static func unpackDualFrame(payload: Data, flags: UInt8) -> (Data, Data?) {
+        if (flags & flagFecPresent) != 0, payload.count >= 4 {
+            let s = payload.startIndex
+            let currLen = (Int(payload[s]) << 8) | Int(payload[s + 1])
+            if currLen >= 1 && currLen <= payload.count - 2 {
+                let curr = payload.subdata(in: (s + 2)..<(s + 2 + currLen))
+                let prev: Data? = (2 + currLen < payload.count)
+                    ? payload.subdata(in: (s + 2 + currLen)..<(s + payload.count))
+                    : nil
+                return (curr, prev)
+            }
+        }
+        return (payload, nil)
+    }
 }
 
 enum PacketType: UInt8 {
@@ -25,6 +54,7 @@ enum PacketType: UInt8 {
     case ping = 0x4
     case pong = 0x5
     case bye = 0x6
+    case music = 0x7
 }
 
 struct RideComPacket {

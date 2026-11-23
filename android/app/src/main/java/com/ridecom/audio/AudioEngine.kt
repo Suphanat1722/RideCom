@@ -53,6 +53,9 @@ class AudioEngine(private val context: Context) {
     @Volatile
     var preferBluetooth: Boolean = true
 
+    @Volatile
+    var enableHardwareNs: Boolean = false
+
     @SuppressLint("MissingPermission")
     fun start(
         onCaptureFrame: (ShortArray) -> Unit,
@@ -73,25 +76,31 @@ class AudioEngine(private val context: Context) {
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(frameBytes * 6)
 
-        val record = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-            RideComProtocol.SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            minRecBuf
-        )
+        val record = createBestAudioRecord(minRecBuf)
+        if (record.state != AudioRecord.STATE_INITIALIZED) {
+            record.release()
+            stop()
+            throw IllegalStateException("AudioRecord failed to initialize (check microphone permission)")
+        }
         audioRecord = record
 
         val sessionId = record.audioSessionId
-        if (AcousticEchoCanceler.isAvailable()) {
-            aec = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
-        }
-        if (NoiseSuppressor.isAvailable()) {
-            ns = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
-        }
-        if (AutomaticGainControl.isAvailable()) {
-            agc = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
-        }
+        try {
+            if (AcousticEchoCanceler.isAvailable()) {
+                aec = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
+            }
+        } catch (_: Throwable) {}
+        try {
+            if (NoiseSuppressor.isAvailable()) {
+                ns = NoiseSuppressor.create(sessionId)?.apply { enabled = enableHardwareNs }
+            }
+        } catch (_: Throwable) {}
+        try {
+            if (AutomaticGainControl.isAvailable()) {
+                // Disable OEM AGC when WindDsp is active so fan wind doesn't pump or duck mic gain
+                agc = AutomaticGainControl.create(sessionId)?.apply { enabled = enableHardwareNs }
+            }
+        } catch (_: Throwable) {}
 
         val minPlayBuf = AudioTrack.getMinBufferSize(
             RideComProtocol.SAMPLE_RATE,
@@ -117,6 +126,11 @@ class AudioEngine(private val context: Context) {
             .setTransferMode(AudioTrack.MODE_STREAM)
             .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .build()
+        if (track.state != AudioTrack.STATE_INITIALIZED) {
+            track.release()
+            stop()
+            throw IllegalStateException("AudioTrack failed to initialize")
+        }
         audioTrack = track
 
         record.startRecording()
@@ -126,13 +140,39 @@ class AudioEngine(private val context: Context) {
         captureThread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             val pcm = ShortArray(RideComProtocol.FRAME_SAMPLES)
+            var consecutiveErrors = 0
             while (running.get()) {
-                val read = record.read(pcm, 0, pcm.size, AudioRecord.READ_BLOCKING)
+                val read = try {
+                    record.read(pcm, 0, pcm.size, AudioRecord.READ_BLOCKING)
+                } catch (_: Throwable) {
+                    -1
+                }
                 if (read == pcm.size) {
+                    consecutiveErrors = 0
                     val copy = pcm.copyOf()
                     if (!txQueue.offer(copy)) {
                         txQueue.poll()
                         txQueue.offer(copy)
+                    }
+                } else if (read in 1 until pcm.size) {
+                    consecutiveErrors = 0
+                    pcm.fill(0, read, pcm.size)
+                    val copy = pcm.copyOf()
+                    if (!txQueue.offer(copy)) {
+                        txQueue.poll()
+                        txQueue.offer(copy)
+                    }
+                } else {
+                    // Prevent 100% CPU spin if mic is temporarily preempted by a phone call or BT SCO switch
+                    consecutiveErrors++
+                    try {
+                        if (consecutiveErrors == 15 && running.get()) {
+                            try { record.stop() } catch (_: Throwable) {}
+                            try { record.startRecording() } catch (_: Throwable) {}
+                        }
+                        Thread.sleep(20L)
+                    } catch (_: InterruptedException) {
+                        break
                     }
                 }
             }
@@ -141,7 +181,11 @@ class AudioEngine(private val context: Context) {
         txWorkerThread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
             while (running.get()) {
-                val frame = txQueue.poll(100, TimeUnit.MILLISECONDS) ?: continue
+                val frame = try {
+                    txQueue.poll(100, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    break
+                } ?: continue
                 onCaptureFrame(frame)
             }
         }, "RideCom-TxWorker").apply { start() }
@@ -149,11 +193,66 @@ class AudioEngine(private val context: Context) {
         playbackThread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             val pcm = ShortArray(RideComProtocol.FRAME_SAMPLES)
+            var consecutiveErrors = 0
             while (running.get()) {
                 onNeedPlaybackFrame(pcm)
-                track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
+                val written = try {
+                    track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
+                } catch (_: Throwable) {
+                    -1
+                }
+                if (written > 0) {
+                    consecutiveErrors = 0
+                } else {
+                    consecutiveErrors++
+                    try {
+                        if (consecutiveErrors == 15 && running.get()) {
+                            try { track.pause() } catch (_: Throwable) {}
+                            try { track.flush() } catch (_: Throwable) {}
+                            try { track.play() } catch (_: Throwable) {}
+                        }
+                        Thread.sleep(20L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
             }
         }, "RideCom-AudioPlayback").apply { start() }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun createBestAudioRecord(bufferSizeBytes: Int): AudioRecord {
+        // Always use VOICE_COMMUNICATION (or MIC fallback) while in MODE_IN_COMMUNICATION
+        // because Samsung Exynos HAL mutes VOICE_RECOGNITION during communication mode.
+        val first = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                RideComProtocol.SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                bufferSizeBytes
+            )
+        } catch (_: Throwable) {
+            null
+        }
+        if (first != null && first.state == AudioRecord.STATE_INITIALIZED) {
+            return first
+        }
+        try { first?.release() } catch (_: Throwable) {}
+
+        return AudioRecord(
+            MediaRecorder.AudioSource.MIC,
+            RideComProtocol.SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            bufferSizeBytes
+        )
+    }
+
+    fun setHardwareNoiseSuppressor(enabled: Boolean) {
+        enableHardwareNs = enabled
+        try { ns?.enabled = enabled } catch (_: Throwable) {}
+        try { agc?.enabled = enabled } catch (_: Throwable) {}
     }
 
     fun switchRoute(useBluetooth: Boolean): AudioRoute {
@@ -166,15 +265,13 @@ class AudioEngine(private val context: Context) {
     private fun registerDeviceCallback() {
         val cb = object : AudioDeviceCallback() {
             override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
-                if (running.get()) {
-                    configureAudioRouting(preferBluetooth)
+                if (running.get() && configureAudioRouting(preferBluetooth)) {
                     routeChangeListener?.invoke(currentRoute)
                 }
             }
 
             override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
-                if (running.get()) {
-                    configureAudioRouting(preferBluetooth)
+                if (running.get() && configureAudioRouting(preferBluetooth)) {
                     routeChangeListener?.invoke(currentRoute)
                 }
             }
@@ -184,58 +281,70 @@ class AudioEngine(private val context: Context) {
     }
 
     @Suppress("DEPRECATION")
-    private fun configureAudioRouting(useBluetooth: Boolean) {
-        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+    private fun configureAudioRouting(useBluetooth: Boolean): Boolean {
+        val prevRoute = currentRoute
+        try {
+            if (audioManager.mode != AudioManager.MODE_IN_COMMUNICATION) {
+                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val devices = audioManager.availableCommunicationDevices
-            val btDevice = if (useBluetooth) {
-                devices.firstOrNull {
-                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                        it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val devices = audioManager.availableCommunicationDevices
+                val btDevice = if (useBluetooth) {
+                    devices.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                    }
+                } else null
+
+                val wiredDevice = devices.firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_USB_HEADSET
                 }
-            } else null
 
-            val wiredDevice = devices.firstOrNull {
-                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET
-            }
+                val speakerDevice = devices.firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                }
 
-            val speakerDevice = devices.firstOrNull {
-                it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-            }
+                val targetDevice = btDevice ?: wiredDevice ?: speakerDevice
+                val targetRoute = when {
+                    btDevice != null -> AudioRoute.BLUETOOTH_HFP
+                    wiredDevice != null -> AudioRoute.WIRED_HEADSET
+                    speakerDevice != null -> AudioRoute.SPEAKER
+                    else -> AudioRoute.EARPIECE
+                }
 
-            when {
-                btDevice != null -> {
-                    audioManager.setCommunicationDevice(btDevice)
+                val activeDevice = audioManager.communicationDevice
+                if (targetDevice != null) {
+                    if (activeDevice?.id != targetDevice.id) {
+                        audioManager.setCommunicationDevice(targetDevice)
+                    }
+                } else if (activeDevice != null) {
+                    audioManager.clearCommunicationDevice()
+                }
+                currentRoute = targetRoute
+                return currentRoute != prevRoute
+            } else {
+                val hasBt = useBluetooth && audioManager.isBluetoothScoAvailableOffCall
+                if (hasBt) {
+                    if (currentRoute != AudioRoute.BLUETOOTH_HFP || !audioManager.isBluetoothScoOn) {
+                        audioManager.isSpeakerphoneOn = false
+                        audioManager.startBluetoothSco()
+                        audioManager.isBluetoothScoOn = true
+                    }
                     currentRoute = AudioRoute.BLUETOOTH_HFP
-                }
-                wiredDevice != null -> {
-                    audioManager.setCommunicationDevice(wiredDevice)
-                    currentRoute = AudioRoute.WIRED_HEADSET
-                }
-                speakerDevice != null -> {
-                    audioManager.setCommunicationDevice(speakerDevice)
+                } else {
+                    if (currentRoute != AudioRoute.SPEAKER || !audioManager.isSpeakerphoneOn) {
+                        audioManager.stopBluetoothSco()
+                        audioManager.isBluetoothScoOn = false
+                        audioManager.isSpeakerphoneOn = true
+                    }
                     currentRoute = AudioRoute.SPEAKER
                 }
-                else -> {
-                    audioManager.clearCommunicationDevice()
-                    currentRoute = AudioRoute.EARPIECE
-                }
+                return currentRoute != prevRoute
             }
-        } else {
-            val hasBt = useBluetooth && audioManager.isBluetoothScoAvailableOffCall
-            if (hasBt) {
-                audioManager.isSpeakerphoneOn = false
-                audioManager.startBluetoothSco()
-                audioManager.isBluetoothScoOn = true
-                currentRoute = AudioRoute.BLUETOOTH_HFP
-            } else {
-                audioManager.stopBluetoothSco()
-                audioManager.isBluetoothScoOn = false
-                audioManager.isSpeakerphoneOn = true
-                currentRoute = AudioRoute.SPEAKER
-            }
+        } catch (_: Throwable) {
+            return false
         }
     }
 
@@ -243,35 +352,43 @@ class AudioEngine(private val context: Context) {
     fun stop() {
         if (!running.compareAndSet(true, false)) return
 
-        deviceCallback?.let { audioManager.unregisterAudioDeviceCallback(it) }
+        deviceCallback?.let {
+            try { audioManager.unregisterAudioDeviceCallback(it) } catch (_: Throwable) {}
+        }
         deviceCallback = null
         routeChangeListener = null
 
         try { audioRecord?.stop() } catch (_: Throwable) {}
         try { audioTrack?.stop() } catch (_: Throwable) {}
 
-        captureThread?.join(400)
-        txWorkerThread?.join(400)
-        playbackThread?.join(400)
+        captureThread?.interrupt()
+        txWorkerThread?.interrupt()
+        playbackThread?.interrupt()
+
+        captureThread?.join(250)
+        txWorkerThread?.join(200)
+        playbackThread?.join(250)
         captureThread = null
         txWorkerThread = null
         playbackThread = null
         txQueue.clear()
 
-        aec?.release(); aec = null
-        ns?.release(); ns = null
-        agc?.release(); agc = null
+        try { aec?.release() } catch (_: Throwable) {}; aec = null
+        try { ns?.release() } catch (_: Throwable) {}; ns = null
+        try { agc?.release() } catch (_: Throwable) {}; agc = null
 
-        audioRecord?.release(); audioRecord = null
-        audioTrack?.release(); audioTrack = null
+        try { audioRecord?.release() } catch (_: Throwable) {}; audioRecord = null
+        try { audioTrack?.release() } catch (_: Throwable) {}; audioTrack = null
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            audioManager.clearCommunicationDevice()
-        } else {
-            audioManager.stopBluetoothSco()
-            audioManager.isBluetoothScoOn = false
-            audioManager.isSpeakerphoneOn = false
-        }
-        audioManager.mode = AudioManager.MODE_NORMAL
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                audioManager.clearCommunicationDevice()
+            } else {
+                audioManager.stopBluetoothSco()
+                audioManager.isBluetoothScoOn = false
+                audioManager.isSpeakerphoneOn = false
+            }
+            audioManager.mode = AudioManager.MODE_NORMAL
+        } catch (_: Throwable) {}
     }
 }

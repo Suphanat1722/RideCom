@@ -4,7 +4,7 @@ enum class JitterPreset(val label: String, val targetFrames: Int, val adaptive: 
     ULTRA_LOW("Ultra-Low (20ms)", 1, false),
     BALANCED("Balanced (40ms)", 2, false),
     STABLE("Stable (80ms)", 4, false),
-    AUTO("Auto (20–100ms)", 2, true)
+    AUTO("Auto Ride (40–100ms)", 3, true)
 }
 
 sealed class PopResult {
@@ -16,7 +16,8 @@ sealed class PopResult {
 
 /**
  * Thread-safe, uint16 wrap-around-safe ring jitter buffer for 20ms Opus frames.
- * Automatically re-syncs cleanly after VOX / silence pauses without sequence drift.
+ * Distinguishes real mid-stream packet loss from end-of-talkspurt (VOX silence) so pause gaps
+ * never inflate packet-loss telemetry or push the adaptive buffer to maximum latency.
  */
 class JitterBuffer(preset: JitterPreset = JitterPreset.BALANCED) {
     private val capacity = 32
@@ -30,6 +31,8 @@ class JitterBuffer(preset: JitterPreset = JitterPreset.BALANCED) {
     private var highestSeenSeq = 0
     private var stableReads = 0
     private var consecutiveMissing = 0
+    private var pendingLost = 0
+    private var bufferingWaitPops = 0
 
     var totalExpected: Long = 0L
         private set
@@ -53,6 +56,8 @@ class JitterBuffer(preset: JitterPreset = JitterPreset.BALANCED) {
         highestSeenSeq = 0
         stableReads = 0
         consecutiveMissing = 0
+        pendingLost = 0
+        bufferingWaitPops = 0
         totalExpected = 0L
         totalLost = 0L
     }
@@ -75,18 +80,29 @@ class JitterBuffer(preset: JitterPreset = JitterPreset.BALANCED) {
             nextReadSeq = normSeq
             highestSeenSeq = normSeq
             consecutiveMissing = 0
+            pendingLost = 0
+            bufferingWaitPops = 0
         } else {
+            val existing = slots[normSeq % capacity]
+            if (existing != null && existing.seq == normSeq) {
+                // Already received this frame (e.g. via piggyback redundancy)
+                return
+            }
             val diffFromRead = seqDiff(normSeq, nextReadSeq)
-            if (diffFromRead < -4 || diffFromRead > 25) {
-                if (diffFromRead > 25 || diffFromRead < -25) {
-                    slots.fill(null)
-                    nextReadSeq = normSeq
-                    highestSeenSeq = normSeq
-                    buffering = true
-                    consecutiveMissing = 0
-                } else {
-                    return
-                }
+            if (diffFromRead < -25 || diffFromRead > 25) {
+                slots.fill(null)
+                nextReadSeq = normSeq
+                highestSeenSeq = normSeq
+                buffering = true
+                consecutiveMissing = 0
+                pendingLost = 0
+                bufferingWaitPops = 0
+            } else if (diffFromRead < 0) {
+                // Late packet already played/skipped past nextReadSeq
+                return
+            } else if (pendingLost > 0) {
+                // A newer packet arrived while waiting on missing tail frames -> confirm genuine loss
+                commitPendingLoss()
             }
             if (seqDiff(normSeq, highestSeenSeq) > 0) {
                 highestSeenSeq = normSeq
@@ -101,10 +117,18 @@ class JitterBuffer(preset: JitterPreset = JitterPreset.BALANCED) {
 
         val bufferedDepth = seqDiff(highestSeenSeq, nextReadSeq) + 1
         if (buffering) {
-            if (bufferedDepth >= currentTargetFrames) {
+            val hasEndMarker = hasTalkspurtEndQueued(bufferedDepth)
+            if (bufferedDepth >= currentTargetFrames || hasEndMarker) {
                 buffering = false
                 consecutiveMissing = 0
+                pendingLost = 0
+                bufferingWaitPops = 0
             } else {
+                bufferingWaitPops++
+                // If a stray short packet sits uncompleted for 200ms (10 pops), flush it
+                if (bufferingWaitPops >= 10) {
+                    rearmForNextTalkspurt()
+                }
                 return PopResult.Buffering
             }
         }
@@ -121,29 +145,44 @@ class JitterBuffer(preset: JitterPreset = JitterPreset.BALANCED) {
         if (slot != null && slot.seq == nextReadSeq) {
             slots[idx] = null
             nextReadSeq = (nextReadSeq + 1) and 0xFFFF
+            if (pendingLost > 0) {
+                commitPendingLoss()
+            }
             consecutiveMissing = 0
             totalExpected++
             if (preset.adaptive) {
                 stableReads++
-                if (stableReads >= 150 && currentTargetFrames > 1) {
+                // Shrink after 3 seconds (150 frames) of 0-loss stability, never below 40ms (2 frames)
+                if (stableReads >= 150 && currentTargetFrames > 2) {
                     currentTargetFrames--
                     stableReads = 0
                 }
             }
+            val isEndOfTalkspurt = (slot.flags and RideComProtocol.FLAG_TALKSPURT_END) != 0
+            if (isEndOfTalkspurt && seqDiff(highestSeenSeq, nextReadSeq) < 0) {
+                rearmForNextTalkspurt()
+            }
             return PopResult.Frame(slot.payload, slot.flags)
         }
 
+        val newerPacketsQueued = seqDiff(highestSeenSeq, nextReadSeq) > 0
         consecutiveMissing++
-        // If 6+ consecutive frames are absent (120ms+), treat as talkspurt end / VOX silence.
-        // Re-arm cleanly so the next talkspurt syncs immediately without dropping packets!
-        if (consecutiveMissing >= 6) {
-            slots.fill(null)
-            initialized = false
-            buffering = true
-            consecutiveMissing = 0
-            return PopResult.Buffering
+        if (!newerPacketsQueued) {
+            // We are at the tail of the stream: could be talkspurt end (VOX closed) or jitter delay.
+            // Hold loss accounting until a subsequent packet actually arrives.
+            if (consecutiveMissing >= 6) {
+                rearmForNextTalkspurt()
+                return PopResult.Buffering
+            }
+            pendingLost++
+            nextReadSeq = (nextReadSeq + 1) and 0xFFFF
+            return PopResult.Missing
         }
 
+        // Newer packets are already in the buffer ahead of nextReadSeq -> confirmed mid-stream loss
+        if (pendingLost > 0) {
+            commitPendingLoss()
+        }
         totalExpected++
         totalLost++
         stableReads = 0
@@ -160,6 +199,38 @@ class JitterBuffer(preset: JitterPreset = JitterPreset.BALANCED) {
         } else {
             PopResult.Missing
         }
+    }
+
+    private fun commitPendingLoss() {
+        totalExpected += pendingLost
+        totalLost += pendingLost
+        pendingLost = 0
+        stableReads = 0
+        if (preset.adaptive && currentTargetFrames < 5) {
+            currentTargetFrames++
+        }
+    }
+
+    private fun hasTalkspurtEndQueued(depth: Int): Boolean {
+        if (depth <= 0) return false
+        val scan = depth.coerceAtMost(capacity)
+        for (i in 0 until scan) {
+            val sSeq = (nextReadSeq + i) and 0xFFFF
+            val s = slots[sSeq % capacity]
+            if (s != null && s.seq == sSeq && (s.flags and RideComProtocol.FLAG_TALKSPURT_END) != 0) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun rearmForNextTalkspurt() {
+        slots.fill(null)
+        initialized = false
+        buffering = true
+        consecutiveMissing = 0
+        pendingLost = 0
+        bufferingWaitPops = 0
     }
 
     private fun seqDiff(a: Int, b: Int): Int {

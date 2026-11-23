@@ -19,6 +19,40 @@ object RideComProtocol {
     const val FLAG_VOICE_ACTIVE: Int = 1 shl 0
     const val FLAG_PTT_ACTIVE: Int = 1 shl 1
     const val FLAG_FEC_PRESENT: Int = 1 shl 2
+    const val FLAG_TALKSPURT_END: Int = 1 shl 3
+
+    /**
+     * Packs [currentOpus] along with an optional [previousOpus] (seq - 1) for 100% single-packet-loss
+     * recovery on 2.4GHz Wi-Fi when FLAG_FEC_PRESENT is set.
+     */
+    fun packDualFrame(currentOpus: ByteArray, previousOpus: ByteArray?): Pair<ByteArray, Boolean> {
+        if (previousOpus == null || previousOpus.isEmpty() || currentOpus.size + previousOpus.size + 2 > 1200) {
+            return currentOpus to false
+        }
+        val buf = ByteBuffer.allocate(2 + currentOpus.size + previousOpus.size).order(ByteOrder.BIG_ENDIAN)
+        buf.putShort((currentOpus.size and 0xFFFF).toShort())
+        buf.put(currentOpus)
+        buf.put(previousOpus)
+        return buf.array() to true
+    }
+
+    /**
+     * Unpacks a payload that may carry a piggybacked (seq - 1) frame when FLAG_FEC_PRESENT is set.
+     * Returns (primaryOpusFrame, redundantPreviousOpusFrame?).
+     */
+    fun unpackDualFrame(payload: ByteArray, flags: Int): Pair<ByteArray, ByteArray?> {
+        if ((flags and FLAG_FEC_PRESENT) != 0 && payload.size >= 4) {
+            val currLen = ((payload[0].toInt() and 0xFF) shl 8) or (payload[1].toInt() and 0xFF)
+            if (currLen in 1..(payload.size - 2)) {
+                val curr = payload.copyOfRange(2, 2 + currLen)
+                val prev = if (2 + currLen < payload.size) {
+                    payload.copyOfRange(2 + currLen, payload.size)
+                } else null
+                return curr to prev
+            }
+        }
+        return payload to null
+    }
 }
 
 enum class PacketType(val code: Int) {
@@ -27,7 +61,8 @@ enum class PacketType(val code: Int) {
     HELLO_ACK(0x3),
     PING(0x4),
     PONG(0x5),
-    BYE(0x6);
+    BYE(0x6),
+    MUSIC(0x7);
 
     companion object {
         fun fromCode(code: Int): PacketType? = entries.firstOrNull { it.code == code }

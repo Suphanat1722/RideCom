@@ -1,5 +1,6 @@
 package com.ridecom.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,9 +8,9 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjectionManager
-import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -17,19 +18,22 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.ridecom.audio.AudioCueMixer
 import com.ridecom.audio.AudioEngine
 import com.ridecom.audio.AudioRoute
 import com.ridecom.audio.CueTone
-import com.ridecom.audio.MusicSharer
 import com.ridecom.audio.SystemAudioSharer
 import com.ridecom.audio.VoxGate
+import com.ridecom.audio.WindDsp
+import com.ridecom.audio.WindMode
 import com.ridecom.codec.OpusCodec
 import com.ridecom.data.RideComPrefs
 import com.ridecom.network.UdpIntercomClient
 import com.ridecom.protocol.JitterBuffer
 import com.ridecom.protocol.JitterPreset
 import com.ridecom.protocol.PopResult
+import com.ridecom.protocol.RideComPacket
 import com.ridecom.protocol.RideComProtocol
 import com.ridecom.ui.MainActivity
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,7 +41,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.util.Locale
-import java.util.concurrent.ArrayBlockingQueue
 
 data class IntercomState(
     val active: Boolean = false,
@@ -49,26 +52,28 @@ data class IntercomState(
     val pttPressed: Boolean = false,
     val voxOpen: Boolean = false,
     val inputLevelDb: Float = -90f,
-    val voxThresholdDb: Float = -58f,
+    val noiseFloorDb: Float = -58f,
+    val effectiveGateDb: Float = -54f,
+    val voxThresholdDb: Float = -54f,
+    val windMode: WindMode = WindMode.CRUISE,
     val rttMs: Int = 0,
     val packetLossPct: Float = 0f,
-    val bufferMs: Int = 40,
-    val jitterPreset: JitterPreset = JitterPreset.BALANCED,
+    val bufferMs: Int = 60,
+    val jitterPreset: JitterPreset = JitterPreset.AUTO,
     val bitrateKbps: Int = 24,
     val audioRoute: AudioRoute = AudioRoute.SPEAKER,
     val preferBluetooth: Boolean = true,
     val audioCuesEnabled: Boolean = true,
-    val musicLoaded: Boolean = false,
-    val musicPlaying: Boolean = false,
-    val musicTrackTitle: String = "",
-    val musicVolume: Float = 0.35f,
-    val appAudioSharing: Boolean = false
+    val musicVolume: Float = 0.50f,
+    val appAudioSharing: Boolean = false,
+    val appAudioActiveSignal: Boolean = false,
+    val remoteMusicPlaying: Boolean = false,
+    val errorMessage: String? = null
 )
 
 class IntercomService : Service() {
 
     private lateinit var prefs: RideComPrefs
-    private lateinit var musicSharer: MusicSharer
     private lateinit var systemAudioSharer: SystemAudioSharer
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -76,16 +81,30 @@ class IntercomService : Service() {
 
     private var audioEngine: AudioEngine? = null
     private var udpClient: UdpIntercomClient? = null
-    private var opusCodec: OpusCodec? = null
-    private val jitterBuffer = JitterBuffer(JitterPreset.BALANCED)
+    private var voiceCodec: OpusCodec? = null
+    private var musicCodec: OpusCodec? = null
+    private var windDsp: WindDsp? = null
+    private val voiceJitterBuffer = JitterBuffer(JitterPreset.AUTO)
+    private val musicJitterBuffer = JitterBuffer(JitterPreset.STABLE)
     private val voxGate = VoxGate()
     private val cueMixer = AudioCueMixer()
-    private val localMusicQueue = ArrayBlockingQueue<ShortArray>(8)
 
-    private var consecutivePlc = 0
-    private var wasPlayingRemote = false
-    private var lastRemoteAudioMs = 0L
+    private val silenceFrame = ShortArray(RideComProtocol.FRAME_SAMPLES)
+    private val musicDecodeBuf = ShortArray(RideComProtocol.FRAME_SAMPLES)
+    private var wasTransmittingVoice = false
+    private var wasTransmittingMusic = false
+    private var consecutiveVoicePlc = 0
+    private var consecutiveMusicPlc = 0
+    private var wasPlayingRemoteVoice = false
+    private var wasPlayingRemoteMusic = false
+    private var rxMusicDuckGain = 1.0f
+    @Volatile
+    private var lastRemoteVoiceMs = 0L
+    @Volatile
+    private var lastRemoteMusicMs = 0L
     private var wasPeerConnected = false
+    @Volatile
+    private var lastNotifLabel = ""
     private var uiTickCounter = 0
 
     private var perfEncCount = 0
@@ -100,8 +119,7 @@ class IntercomService : Service() {
         super.onCreate()
         instance = this
         prefs = RideComPrefs(this)
-        musicSharer = MusicSharer(this)
-        systemAudioSharer = SystemAudioSharer(this)
+        systemAudioSharer = SystemAudioSharer()
         loadSavedSettings()
         createNotificationChannel()
     }
@@ -109,19 +127,23 @@ class IntercomService : Service() {
     private fun loadSavedSettings() {
         val vox = prefs.voxThresholdDb
         val preset = prefs.jitterPreset
+        val wind = prefs.windMode
         val bitrate = prefs.bitrateKbps
         val cues = prefs.audioCuesEnabled
         val musicVol = prefs.musicVolume
 
         voxGate.thresholdDb = vox
-        jitterBuffer.setPreset(preset)
+        voiceJitterBuffer.setPreset(preset)
+        musicJitterBuffer.setPreset(JitterPreset.STABLE)
         cueMixer.enabled = cues
-        musicSharer.volume = musicVol
+        systemAudioSharer.volume = musicVol
 
         _state.update {
             it.copy(
                 voxThresholdDb = vox,
+                effectiveGateDb = voxGate.effectiveThresholdDb(wind),
                 jitterPreset = preset,
+                windMode = wind,
                 bufferMs = preset.targetFrames * RideComProtocol.FRAME_MS,
                 bitrateKbps = bitrate,
                 audioCuesEnabled = cues,
@@ -148,254 +170,390 @@ class IntercomService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun pushUnpackedToBuffer(packet: RideComPacket, targetBuffer: JitterBuffer) {
+        val (primary, redundantPrev) = RideComProtocol.unpackDualFrame(packet.payload, packet.flags)
+        if (redundantPrev != null && redundantPrev.isNotEmpty()) {
+            val prevSeq = (packet.sequence - 1) and 0xFFFF
+            val prevFlags = packet.flags and RideComProtocol.FLAG_TALKSPURT_END.inv()
+            targetBuffer.push(prevSeq, redundantPrev, prevFlags)
+        }
+        if (primary.isNotEmpty()) {
+            targetBuffer.push(packet.sequence, primary, packet.flags)
+        }
+    }
+
     private fun startIntercom(targetIp: String?, deviceName: String) {
         if (_state.value.active) return
 
-        val notification = buildNotification("Connecting...")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIF_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            )
-        } else {
-            startForeground(NOTIF_ID, notification)
+        val hasMicPerm = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMicPerm) {
+            _state.update {
+                it.copy(errorMessage = "Microphone permission is required. Please grant permission and try again.")
+            }
+            stopSelf()
+            return
         }
 
-        acquireLocks()
+        _state.update { it.copy(errorMessage = null) }
 
-        val current = _state.value
-        voxGate.thresholdDb = current.voxThresholdDb
-        cueMixer.enabled = current.audioCuesEnabled
-        cueMixer.clear()
-        localMusicQueue.clear()
-        jitterBuffer.reset()
-        jitterBuffer.setPreset(current.jitterPreset)
-        consecutivePlc = 0
-        wasPlayingRemote = false
-        wasPeerConnected = false
-        lastRemoteAudioMs = 0L
-
-        val codec = OpusCodec(current.bitrateKbps * 1000)
-        opusCodec = codec
-
-        val client = UdpIntercomClient(localName = deviceName)
-        udpClient = client
-
-        client.start(
-            targetHost = targetIp,
-            onAudioPacket = { packet ->
-                jitterBuffer.push(packet.sequence, packet.payload, packet.flags)
-            },
-            onPeerUpdate = { connected, name, ip, rtt ->
-                if (connected && !wasPeerConnected) {
-                    wasPeerConnected = true
-                    cueMixer.play(CueTone.CONNECTED)
-                    if (ip.isNotBlank()) {
-                        prefs.lastPeerIp = ip
-                        if (name.isNotBlank()) prefs.lastPeerName = name
-                    }
-                } else if (!connected && wasPeerConnected) {
-                    wasPeerConnected = false
-                    cueMixer.play(CueTone.DISCONNECTED)
-                }
-
-                _state.update {
-                    it.copy(
-                        peerConnected = connected,
-                        peerName = name,
-                        peerIp = ip,
-                        rttMs = rtt,
-                        packetLossPct = jitterBuffer.packetLossPercent(),
-                        bufferMs = jitterBuffer.currentBufferMs()
-                    )
-                }
-                val label = if (connected) "Connected: $name (${rtt}ms)" else "Waiting for rider..."
-                updateNotification(label)
-            }
-        )
-
-        val engine = AudioEngine(this)
-        engine.preferBluetooth = current.preferBluetooth
-        audioEngine = engine
-
-        engine.start(
-            onCaptureFrame = { pcm ->
-                val s = _state.value
-                val gateOpen = voxGate.process(pcm)
-                val shouldTxVoice = when {
-                    s.muted -> false
-                    s.pttMode -> s.pttPressed
-                    else -> gateOpen
-                }
-
-                val nowMs = SystemClock.elapsedRealtime()
-                val duckThresholdDb = maxOf(s.voxThresholdDb + 14f, -38f)
-                val localSpeakingForDuck = !s.muted && (
-                    if (s.pttMode) s.pttPressed else voxGate.lastLevelDb >= duckThresholdDb
+        val notification = buildNotification("Connecting...")
+        lastNotifLabel = "Connecting..."
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIF_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                 )
-                val remoteSpeakingForDuck = (nowMs - lastRemoteAudioMs) < 550L
-                val speechForDuck = localSpeakingForDuck || remoteSpeakingForDuck
+            } else {
+                startForeground(NOTIF_ID, notification)
+            }
+        } catch (t: Throwable) {
+            Log.e("RideComService", "Failed to start foreground service", t)
+            _state.update { it.copy(errorMessage = "Could not start background audio service: ${t.message}") }
+            stopSelf()
+            return
+        }
 
-                val musicActiveNow = musicSharer.isPlaying || systemAudioSharer.isSharing
-                codec.setMusicMode(musicActiveNow)
+        try {
+            acquireLocks()
 
-                val musicFrame = musicSharer.nextFrame(voiceActive = speechForDuck, nowMs = nowMs)
-                if (musicFrame != null) {
-                    if (!localMusicQueue.offer(musicFrame)) {
-                        localMusicQueue.poll()
-                        localMusicQueue.offer(musicFrame)
+            val current = _state.value
+            voxGate.thresholdDb = current.voxThresholdDb
+            cueMixer.enabled = current.audioCuesEnabled
+            cueMixer.clear()
+            voiceJitterBuffer.reset()
+            voiceJitterBuffer.setPreset(current.jitterPreset)
+            musicJitterBuffer.reset()
+            musicJitterBuffer.setPreset(JitterPreset.STABLE)
+            wasTransmittingVoice = false
+            wasTransmittingMusic = false
+            consecutiveVoicePlc = 0
+            consecutiveMusicPlc = 0
+            wasPlayingRemoteVoice = false
+            wasPlayingRemoteMusic = false
+            rxMusicDuckGain = 1.0f
+            wasPeerConnected = false
+            lastRemoteVoiceMs = 0L
+            lastRemoteMusicMs = 0L
+
+            val vCodec = OpusCodec(current.bitrateKbps * 1000)
+            voiceCodec = vCodec
+            val mCodec = OpusCodec(36000).apply { setMusicMode(true) }
+            musicCodec = mCodec
+            val dsp = WindDsp(current.windMode)
+            windDsp = dsp
+
+            val client = UdpIntercomClient(localName = deviceName)
+            udpClient = client
+
+            client.start(
+                targetHost = targetIp,
+                onAudioPacket = { packet ->
+                    pushUnpackedToBuffer(packet, voiceJitterBuffer)
+                },
+                onMusicPacket = { packet ->
+                    pushUnpackedToBuffer(packet, musicJitterBuffer)
+                },
+                onPeerUpdate = { connected, name, ip, rtt ->
+                    if (connected && !wasPeerConnected) {
+                        wasPeerConnected = true
+                        cueMixer.play(CueTone.CONNECTED)
+                        if (ip.isNotBlank()) {
+                            prefs.lastPeerIp = ip
+                            if (name.isNotBlank()) prefs.lastPeerName = name
+                        }
+                    } else if (!connected && wasPeerConnected) {
+                        wasPeerConnected = false
+                        cueMixer.play(CueTone.DISCONNECTED)
                     }
-                }
-                val sysAudioFrame = systemAudioSharer.nextFrame(speechActive = speechForDuck, nowMs = nowMs)
 
-                var txPcm: ShortArray? = if (shouldTxVoice) pcm.copyOf() else null
-                if (musicFrame != null) {
-                    if (txPcm == null) txPcm = musicFrame.copyOf()
-                    else MusicSharer.mixInto(txPcm, musicFrame)
-                }
-                if (sysAudioFrame != null) {
-                    if (txPcm == null) txPcm = sysAudioFrame
-                    else MusicSharer.mixInto(txPcm, sysAudioFrame)
-                }
-
-                if (txPcm != null) {
-                    val t0 = System.nanoTime()
-                    val encoded = codec.encode(txPcm)
-                    perfEncTotalUs += (System.nanoTime() - t0) / 1000L
-                    perfEncCount++
-                    if (encoded.isNotEmpty()) {
-                        val flags = (if (shouldTxVoice) RideComProtocol.FLAG_VOICE_ACTIVE else 0) or
-                            (if (s.pttMode && s.pttPressed) RideComProtocol.FLAG_PTT_ACTIVE else 0)
-                        client.sendAudio(encoded, flags)
-                    }
-                }
-
-                if (nowMs - perfLastLogMs >= 2000L) {
-                    perfLastLogMs = nowMs
-                    val encAvg = if (perfEncCount > 0) perfEncTotalUs / perfEncCount / 1000.0 else 0.0
-                    val decAvg = if (perfDecCount > 0) perfDecTotalUs / perfDecCount / 1000.0 else 0.0
-                    Log.d(
-                        "RideComPerf",
-                        String.format(
-                            Locale.US,
-                            "enc=%.2fms(%d) dec=%.2fms(%d) loss=%.1f%% buf=%dms",
-                            encAvg, perfEncCount, decAvg, perfDecCount,
-                            jitterBuffer.packetLossPercent(), jitterBuffer.currentBufferMs()
-                        )
-                    )
-                    perfEncCount = 0; perfEncTotalUs = 0L
-                    perfDecCount = 0; perfDecTotalUs = 0L
-                }
-
-                uiTickCounter++
-                if (uiTickCounter >= 4) {
-                    uiTickCounter = 0
                     _state.update {
                         it.copy(
-                            inputLevelDb = voxGate.lastLevelDb,
-                            voxOpen = shouldTxVoice
+                            peerConnected = connected,
+                            peerName = name,
+                            peerIp = ip,
+                            rttMs = rtt,
+                            packetLossPct = voiceJitterBuffer.packetLossPercent(),
+                            bufferMs = voiceJitterBuffer.currentBufferMs()
                         )
                     }
+                    val sharingSuffix = if (_state.value.appAudioSharing) " • Sharing Audio" else ""
+                    val label = if (connected) {
+                        "Connected: ${name.ifBlank { ip }}$sharingSuffix"
+                    } else {
+                        "Auto-Scanning Riders on UDP :50000...$sharingSuffix"
+                    }
+                    updateNotification(label)
                 }
-            },
-            onNeedPlaybackFrame = { outPcm ->
-                var hasRemoteAudio = false
-                when (val result = jitterBuffer.pop()) {
-                    is PopResult.Frame -> {
-                        consecutivePlc = 0
-                        try {
-                            val t0 = System.nanoTime()
-                            val n = codec.decode(result.payload, outPcm)
-                            perfDecTotalUs += (System.nanoTime() - t0) / 1000L
-                            perfDecCount++
-                            if (n > 0) {
-                                hasRemoteAudio = true
-                                if ((result.flags and RideComProtocol.FLAG_VOICE_ACTIVE) != 0 && computeRmsDb(outPcm) >= -38f) {
-                                    lastRemoteAudioMs = SystemClock.elapsedRealtime()
-                                }
-                                if (!wasPlayingRemote) {
-                                    AudioCueMixer.applyFade(outPcm, fadeIn = true)
-                                }
-                            }
-                        } catch (_: Throwable) {
-                            outPcm.fill(0)
+            )
+
+            val engine = AudioEngine(this)
+            engine.preferBluetooth = current.preferBluetooth
+            engine.enableHardwareNs = (current.windMode == WindMode.OFF)
+            audioEngine = engine
+
+            engine.start(
+                onCaptureFrame = { pcm ->
+                    val s = _state.value
+                    // 1. Run Native C++ Motorcycle Wind-Noise Killer DSP
+                    dsp.processInPlace(pcm)
+                    val filteredDb = dsp.lastFilteredDb
+                    val floorDb = dsp.lastNoiseFloorDb
+
+                    // 2. Evaluate Adaptive SNR VOX gate
+                    val gateOpen = voxGate.processWithDsp(
+                        filteredDb = filteredDb,
+                        noiseFloorDb = floorDb,
+                        windMode = s.windMode
+                    )
+                    val shouldTxVoice = when {
+                        s.muted -> false
+                        s.pttMode -> s.pttPressed
+                        else -> gateOpen
+                    }
+
+                    val nowMs = SystemClock.elapsedRealtime()
+                    val remoteSpeaking = (nowMs - lastRemoteVoiceMs) < 550L
+
+                    // 3. Transmit Voice Stream (PacketType.AUDIO) on dedicated voice codec
+                    if (shouldTxVoice) {
+                        wasTransmittingVoice = true
+                        val t0 = System.nanoTime()
+                        val encodedVoice = vCodec.encode(pcm)
+                        perfEncTotalUs += (System.nanoTime() - t0) / 1000L
+                        perfEncCount++
+                        if (encodedVoice.isNotEmpty()) {
+                            val flags = RideComProtocol.FLAG_VOICE_ACTIVE or
+                                (if (s.pttMode && s.pttPressed) RideComProtocol.FLAG_PTT_ACTIVE else 0)
+                            client.sendAudio(encodedVoice, flags)
+                        }
+                    } else if (wasTransmittingVoice) {
+                        wasTransmittingVoice = false
+                        val encodedEnd = vCodec.encode(silenceFrame)
+                        if (encodedEnd.isNotEmpty()) {
+                            client.sendAudio(encodedEnd, RideComProtocol.FLAG_TALKSPURT_END)
                         }
                     }
-                    is PopResult.FecRecovery -> {
-                        consecutivePlc = 0
-                        try {
-                            if (codec.decodeFec(result.nextPayload, outPcm) > 0) {
-                                hasRemoteAudio = true
-                            }
-                        } catch (_: Throwable) {
-                            outPcm.fill(0)
+
+                    // 4. Transmit Music Stream (PacketType.MUSIC) on dedicated 48kHz->16kHz music codec
+                    val localSpeakingForDuck = shouldTxVoice && filteredDb >= maxOf(floorDb + 3f, -45f)
+                    val sysAudioFrame = systemAudioSharer.nextFrame(
+                        speechActive = localSpeakingForDuck || remoteSpeaking,
+                        nowMs = nowMs
+                    )
+                    if (sysAudioFrame != null) {
+                        wasTransmittingMusic = true
+                        val encodedMusic = mCodec.encode(sysAudioFrame)
+                        if (encodedMusic.isNotEmpty()) {
+                            client.sendMusic(encodedMusic, 0)
+                        }
+                    } else if (wasTransmittingMusic) {
+                        wasTransmittingMusic = false
+                        val encodedEnd = mCodec.encode(silenceFrame)
+                        if (encodedEnd.isNotEmpty()) {
+                            client.sendMusic(encodedEnd, RideComProtocol.FLAG_TALKSPURT_END)
                         }
                     }
-                    is PopResult.Missing -> {
-                        if (consecutivePlc < 4) {
-                            consecutivePlc++
+
+                    if (nowMs - perfLastLogMs >= 2000L) {
+                        perfLastLogMs = nowMs
+                        val encAvg = if (perfEncCount > 0) perfEncTotalUs / perfEncCount / 1000.0 else 0.0
+                        val decAvg = if (perfDecCount > 0) perfDecTotalUs / perfDecCount / 1000.0 else 0.0
+                        Log.d(
+                            "RideComPerf",
+                            String.format(
+                                Locale.US,
+                                "enc=%.2fms(%d) dec=%.2fms(%d) loss=%.1f%% buf=%dms",
+                                encAvg, perfEncCount, decAvg, perfDecCount,
+                                voiceJitterBuffer.packetLossPercent(), voiceJitterBuffer.currentBufferMs()
+                            )
+                        )
+                        perfEncCount = 0; perfEncTotalUs = 0L
+                        perfDecCount = 0; perfDecTotalUs = 0L
+                    }
+
+                    uiTickCounter++
+                    if (uiTickCounter >= 3) {
+                        uiTickCounter = 0
+                        val effGate = voxGate.effectiveThresholdDb(s.windMode, floorDb)
+                        val remMusicActive = (nowMs - lastRemoteMusicMs) < 600L
+                        _state.update {
+                            it.copy(
+                                inputLevelDb = voxGate.lastLevelDb,
+                                noiseFloorDb = floorDb,
+                                effectiveGateDb = effGate,
+                                voxOpen = shouldTxVoice,
+                                appAudioActiveSignal = systemAudioSharer.isReceivingAudio,
+                                remoteMusicPlaying = remMusicActive
+                            )
+                        }
+                    }
+                },
+                onNeedPlaybackFrame = { outPcm ->
+                    // 1. Decode Remote Voice Stream
+                    var hasRemoteVoice = false
+                    when (val result = voiceJitterBuffer.pop()) {
+                        is PopResult.Frame -> {
+                            consecutiveVoicePlc = 0
                             try {
-                                if (codec.decodePlc(outPcm) > 0) {
-                                    hasRemoteAudio = true
-                                    if (consecutivePlc == 4) {
+                                val t0 = System.nanoTime()
+                                val n = vCodec.decode(result.payload, outPcm)
+                                perfDecTotalUs += (System.nanoTime() - t0) / 1000L
+                                perfDecCount++
+                                if (n > 0) {
+                                    hasRemoteVoice = true
+                                    if ((result.flags and RideComProtocol.FLAG_VOICE_ACTIVE) != 0) {
+                                        lastRemoteVoiceMs = SystemClock.elapsedRealtime()
+                                    }
+                                    if (!wasPlayingRemoteVoice) {
+                                        AudioCueMixer.applyFade(outPcm, fadeIn = true)
+                                    }
+                                    if ((result.flags and RideComProtocol.FLAG_TALKSPURT_END) != 0) {
                                         AudioCueMixer.applyFade(outPcm, fadeIn = false)
                                     }
                                 }
                             } catch (_: Throwable) {
                                 outPcm.fill(0)
                             }
-                        } else {
+                        }
+                        is PopResult.FecRecovery -> {
+                            consecutiveVoicePlc = 0
+                            try {
+                                if (vCodec.decodeFec(result.nextPayload, outPcm) > 0) {
+                                    hasRemoteVoice = true
+                                    if (!wasPlayingRemoteVoice) {
+                                        AudioCueMixer.applyFade(outPcm, fadeIn = true)
+                                    }
+                                }
+                            } catch (_: Throwable) {
+                                outPcm.fill(0)
+                            }
+                        }
+                        is PopResult.Missing -> {
+                            if (consecutiveVoicePlc < 3) {
+                                consecutiveVoicePlc++
+                                try {
+                                    if (vCodec.decodePlc(outPcm) > 0) {
+                                        hasRemoteVoice = true
+                                        if (consecutiveVoicePlc >= 2) {
+                                            AudioCueMixer.applyFade(outPcm, fadeIn = false)
+                                        }
+                                    }
+                                } catch (_: Throwable) {
+                                    outPcm.fill(0)
+                                }
+                            } else {
+                                outPcm.fill(0)
+                            }
+                        }
+                        is PopResult.Buffering -> {
+                            consecutiveVoicePlc = 0
                             outPcm.fill(0)
                         }
                     }
-                    is PopResult.Buffering -> {
+
+                    if (!hasRemoteVoice) {
                         outPcm.fill(0)
                     }
+                    wasPlayingRemoteVoice = hasRemoteVoice
+
+                    // 2. Decode Remote Music Stream (PacketType.MUSIC) & mix with receiver-side Auto-Ducking
+                    var hasRemoteMusic = false
+                    when (val mRes = musicJitterBuffer.pop()) {
+                        is PopResult.Frame -> {
+                            consecutiveMusicPlc = 0
+                            try {
+                                if (mCodec.decode(mRes.payload, musicDecodeBuf) > 0) {
+                                    hasRemoteMusic = true
+                                    lastRemoteMusicMs = SystemClock.elapsedRealtime()
+                                    if (!wasPlayingRemoteMusic) {
+                                        AudioCueMixer.applyFade(musicDecodeBuf, fadeIn = true)
+                                    }
+                                    if ((mRes.flags and RideComProtocol.FLAG_TALKSPURT_END) != 0) {
+                                        AudioCueMixer.applyFade(musicDecodeBuf, fadeIn = false)
+                                    }
+                                }
+                            } catch (_: Throwable) {}
+                        }
+                        is PopResult.FecRecovery -> {
+                            consecutiveMusicPlc = 0
+                            try {
+                                if (mCodec.decodeFec(mRes.nextPayload, musicDecodeBuf) > 0) {
+                                    hasRemoteMusic = true
+                                    lastRemoteMusicMs = SystemClock.elapsedRealtime()
+                                }
+                            } catch (_: Throwable) {}
+                        }
+                        is PopResult.Missing -> {
+                            if (consecutiveMusicPlc < 3) {
+                                consecutiveMusicPlc++
+                                try {
+                                    if (mCodec.decodePlc(musicDecodeBuf) > 0) {
+                                        hasRemoteMusic = true
+                                    }
+                                } catch (_: Throwable) {}
+                            }
+                        }
+                        is PopResult.Buffering -> {
+                            consecutiveMusicPlc = 0
+                        }
+                    }
+                    wasPlayingRemoteMusic = hasRemoteMusic
+
+                    if (hasRemoteMusic) {
+                        val targetDuck = if (hasRemoteVoice) 0.30f else 1.0f
+                        val alpha = if (targetDuck < rxMusicDuckGain) 0.35f else 0.06f
+                        rxMusicDuckGain += (targetDuck - rxMusicDuckGain) * alpha
+                        if (rxMusicDuckGain < 0.99f) {
+                            for (i in musicDecodeBuf.indices) {
+                                musicDecodeBuf[i] = (musicDecodeBuf[i] * rxMusicDuckGain).toInt().toShort()
+                            }
+                        }
+                        SystemAudioSharer.mixInto(outPcm, musicDecodeBuf)
+                    }
+
+                    // 3. Mix in-helmet connection/mute chimes
+                    cueMixer.mixInto(outPcm)
+                },
+                onRouteChanged = { route ->
+                    _state.update { it.copy(audioRoute = route) }
                 }
-
-                if (!hasRemoteAudio) {
-                    outPcm.fill(0)
-                }
-                wasPlayingRemote = hasRemoteAudio
-
-                // Mix local shared music monitor + in-helmet connection/mute chimes
-                localMusicQueue.poll()?.let { MusicSharer.mixInto(outPcm, it) }
-                cueMixer.mixInto(outPcm)
-            },
-            onRouteChanged = { route ->
-                _state.update { it.copy(audioRoute = route) }
-            }
-        )
-
-        _state.update {
-            it.copy(
-                active = true,
-                peerIp = targetIp ?: "",
-                peerConnected = false
             )
-        }
-    }
 
-    private fun computeRmsDb(pcm: ShortArray): Float {
-        var sumSq = 0.0
-        for (s in pcm) {
-            val norm = s / 32768.0
-            sumSq += norm * norm
+            _state.update {
+                it.copy(
+                    active = true,
+                    peerIp = targetIp ?: "",
+                    peerConnected = false,
+                    errorMessage = null
+                )
+            }
+        } catch (t: Throwable) {
+            Log.e("RideComService", "Failed to start intercom", t)
+            val errMsg = t.message ?: "Failed to start audio/network engine"
+            stopIntercom()
+            _state.update { it.copy(errorMessage = errMsg) }
+            stopSelf()
         }
-        val rms = kotlin.math.sqrt(sumSq / pcm.size.coerceAtLeast(1))
-        return if (rms > 1e-6) (20.0 * kotlin.math.log10(rms)).toFloat() else -90f
     }
 
     private fun stopIntercom() {
         systemAudioSharer.stop()
-        musicSharer.stop()
-        localMusicQueue.clear()
         cueMixer.clear()
         audioEngine?.stop(); audioEngine = null
         udpClient?.stop(); udpClient = null
-        opusCodec?.release(); opusCodec = null
-        jitterBuffer.reset()
+        voiceCodec?.release(); voiceCodec = null
+        musicCodec?.release(); musicCodec = null
+        windDsp?.release(); windDsp = null
+        voiceJitterBuffer.reset()
+        musicJitterBuffer.reset()
+        wasTransmittingVoice = false
+        wasTransmittingMusic = false
+        lastNotifLabel = ""
         releaseLocks()
         _state.update {
             it.copy(
@@ -405,10 +563,9 @@ class IntercomService : Service() {
                 inputLevelDb = -90f,
                 rttMs = 0,
                 packetLossPct = 0f,
-                musicLoaded = false,
-                musicPlaying = false,
-                musicTrackTitle = "",
-                appAudioSharing = false
+                appAudioSharing = false,
+                appAudioActiveSignal = false,
+                remoteMusicPlaying = false
             )
         }
     }
@@ -430,17 +587,35 @@ class IntercomService : Service() {
     fun setVoxThreshold(db: Float) {
         voxGate.thresholdDb = db
         prefs.voxThresholdDb = db
-        _state.update { it.copy(voxThresholdDb = db) }
+        val s = _state.value
+        _state.update {
+            it.copy(
+                voxThresholdDb = db,
+                effectiveGateDb = voxGate.effectiveThresholdDb(s.windMode, s.noiseFloorDb)
+            )
+        }
+    }
+
+    fun setWindMode(mode: WindMode) {
+        windDsp?.setMode(mode)
+        audioEngine?.setHardwareNoiseSuppressor(mode == WindMode.OFF)
+        prefs.windMode = mode
+        _state.update {
+            it.copy(
+                windMode = mode,
+                effectiveGateDb = voxGate.effectiveThresholdDb(mode, it.noiseFloorDb)
+            )
+        }
     }
 
     fun setJitterPreset(preset: JitterPreset) {
-        jitterBuffer.setPreset(preset)
+        voiceJitterBuffer.setPreset(preset)
         prefs.jitterPreset = preset
-        _state.update { it.copy(jitterPreset = preset, bufferMs = jitterBuffer.currentBufferMs()) }
+        _state.update { it.copy(jitterPreset = preset, bufferMs = voiceJitterBuffer.currentBufferMs()) }
     }
 
     fun setBitrateKbps(kbps: Int) {
-        opusCodec?.setBitrate(kbps * 1000)
+        voiceCodec?.setBitrate(kbps * 1000)
         prefs.bitrateKbps = kbps
         _state.update { it.copy(bitrateKbps = kbps) }
     }
@@ -451,33 +626,8 @@ class IntercomService : Service() {
         _state.update { it.copy(audioCuesEnabled = enabled) }
     }
 
-    fun loadMusic(uri: Uri) {
-        musicSharer.loadAndPlay(uri)
-        _state.update {
-            it.copy(
-                musicLoaded = musicSharer.isLoaded,
-                musicPlaying = musicSharer.isPlaying,
-                musicTrackTitle = musicSharer.trackTitle
-            )
-        }
-    }
-
-    fun toggleMusicPlayPause() {
-        val playing = musicSharer.togglePlayPause()
-        _state.update { it.copy(musicPlaying = playing) }
-    }
-
-    fun stopMusic() {
-        musicSharer.stop()
-        localMusicQueue.clear()
-        _state.update {
-            it.copy(musicLoaded = false, musicPlaying = false, musicTrackTitle = "")
-        }
-    }
-
     fun setMusicVolume(vol: Float) {
-        val clamped = vol.coerceIn(0f, 0.85f)
-        musicSharer.volume = clamped
+        val clamped = vol.coerceIn(0f, 1.0f)
         systemAudioSharer.volume = clamped
         prefs.musicVolume = clamped
         _state.update { it.copy(musicVolume = clamped) }
@@ -486,22 +636,34 @@ class IntercomService : Service() {
     fun startAppAudioShare(resultCode: Int, data: Intent): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
         return try {
-            val statusLabel = if (_state.value.peerConnected) {
-                "Connected: ${_state.value.peerName} (Sharing App Audio)"
+            val s = _state.value
+            val statusLabel = if (s.peerConnected) {
+                "Connected: ${s.peerName.ifBlank { s.peerIp }} • Sharing Audio"
             } else {
-                "Sharing App Audio..."
+                "Auto-Scanning Riders... • Sharing Audio"
             }
             startForeground(
                 NOTIF_ID,
                 buildNotification(statusLabel),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
             )
+            lastNotifLabel = statusLabel
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            val projection = mpm.getMediaProjection(resultCode, data) ?: return false
+            val projection = mpm.getMediaProjection(resultCode, data)
+            if (projection == null) {
+                stopAppAudioShare()
+                return false
+            }
             systemAudioSharer.volume = _state.value.musicVolume
-            val ok = systemAudioSharer.start(projection)
-            _state.update { it.copy(appAudioSharing = ok) }
-            ok
+            val ok = systemAudioSharer.start(projection) {
+                stopAppAudioShare()
+            }
+            if (!ok) {
+                stopAppAudioShare()
+                return false
+            }
+            _state.update { it.copy(appAudioSharing = true) }
+            true
         } catch (_: Throwable) {
             stopAppAudioShare()
             false
@@ -510,12 +672,15 @@ class IntercomService : Service() {
 
     fun stopAppAudioShare() {
         systemAudioSharer.stop()
-        _state.update { it.copy(appAudioSharing = false) }
+        _state.update { it.copy(appAudioSharing = false, appAudioActiveSignal = false) }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && _state.value.active) {
             try {
+                val s = _state.value
+                val label = if (s.peerConnected) "Connected: ${s.peerName.ifBlank { s.peerIp }}" else "Auto-Scanning Riders on UDP :50000..."
+                lastNotifLabel = label
                 startForeground(
                     NOTIF_ID,
-                    buildNotification(if (_state.value.peerConnected) "Connected: ${_state.value.peerName}" else "Waiting for rider..."),
+                    buildNotification(label),
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                 )
             } catch (_: Throwable) {}
@@ -596,6 +761,8 @@ class IntercomService : Service() {
     }
 
     private fun updateNotification(statusText: String) {
+        if (statusText == lastNotifLabel) return
+        lastNotifLabel = statusText
         val nm = getSystemService(NotificationManager::class.java)
         nm.notify(NOTIF_ID, buildNotification(statusText))
     }
@@ -629,6 +796,7 @@ class IntercomService : Service() {
                 it.copy(
                     voxThresholdDb = prefs.voxThresholdDb,
                     jitterPreset = prefs.jitterPreset,
+                    windMode = prefs.windMode,
                     bufferMs = prefs.jitterPreset.targetFrames * RideComProtocol.FRAME_MS,
                     bitrateKbps = prefs.bitrateKbps,
                     audioCuesEnabled = prefs.audioCuesEnabled,

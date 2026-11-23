@@ -1,6 +1,7 @@
 package com.ridecom.data
 
 import android.content.Context
+import com.ridecom.audio.WindMode
 import com.ridecom.network.PeerDiscovery
 import com.ridecom.protocol.JitterPreset
 
@@ -20,15 +21,19 @@ class RideComPrefs(context: Context) {
         set(value) = prefs.edit().putString("last_peer_name", value).apply()
 
     var voxThresholdDb: Float
-        get() = prefs.getFloat("vox_threshold_db", -58f)
+        get() = prefs.getFloat("vox_threshold_db", -54f)
         set(value) = prefs.edit().putFloat("vox_threshold_db", value).apply()
 
     var jitterPreset: JitterPreset
         get() {
-            val name = prefs.getString("jitter_preset", JitterPreset.BALANCED.name)
-            return JitterPreset.entries.firstOrNull { it.name == name } ?: JitterPreset.BALANCED
+            val name = prefs.getString("jitter_preset", JitterPreset.AUTO.name)
+            return JitterPreset.entries.firstOrNull { it.name == name } ?: JitterPreset.AUTO
         }
         set(value) = prefs.edit().putString("jitter_preset", value.name).apply()
+
+    var windMode: WindMode
+        get() = WindMode.fromCode(prefs.getInt("wind_mode", WindMode.CRUISE.code))
+        set(value) = prefs.edit().putInt("wind_mode", value.code).apply()
 
     var bitrateKbps: Int
         get() = prefs.getInt("bitrate_kbps", 24)

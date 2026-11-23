@@ -1,87 +1,94 @@
 package com.ridecom.audio
 
 import android.annotation.SuppressLint
-import android.content.Context
 import android.media.AudioAttributes
-import android.media.AudioFocusRequest
 import android.media.AudioFormat
-import android.media.AudioManager
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.projection.MediaProjection
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
+import android.os.SystemClock
 import androidx.annotation.RequiresApi
 import com.ridecom.protocol.RideComProtocol
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Captures playback audio from other Android apps (YouTube, Chrome, TikTok, etc.)
+ * Captures playback audio from other Android apps (Spotify, YouTube, Chrome, TikTok, etc.)
  * via Android 10+ AudioPlaybackCapture (MediaProjection).
  *
- * Uses a sample-level circular ring buffer with 40ms pre-buffer to completely eliminate
- * clock-skew micro-stutters between the Media Mixer and the Microphone AudioRecord clock,
- * plus dual-side Auto Voice Ducking (ducks both remote stream and local Android playback).
+ * Captures at the hardware mixer's native 48,000 Hz Stereo PCM_16BIT (avoiding Samsung AudioFlinger
+ * r_submix 16kHz FAST-mixer float corruption on Spotify AAudio!) and downconverts in-process via a
+ * clean 3:1 anti-aliasing decimator to 16,000 Hz Mono.
  */
-class SystemAudioSharer(context: Context) {
-    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+class SystemAudioSharer {
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
 
-    // Sample-level ring buffer: 3200 samples = 200ms capacity @ 16kHz
+    // 16kHz mono output ring buffer: 6400 samples = 400ms capacity
     private val ringLock = Any()
-    private val ring = ShortArray(3200)
+    private val ring = ShortArray(6400)
     private var readPos = 0
     private var writePos = 0
     private var available = 0
     private var prebuffering = true
+    private var consecutiveUnderruns = 0
+    private var consecutiveSilentFrames = 0
+    private var lastSample: Short = 0
+
+    // 1-pole anti-aliasing low-pass filter state for 48kHz -> 16kHz decimation
+    private var lpState: Float = 0f
 
     private var mediaProjection: MediaProjection? = null
+    private var projectionCallback: MediaProjection.Callback? = null
     private var audioRecord: AudioRecord? = null
     private var captureThread: Thread? = null
 
-    private var duckFocusRequest: AudioFocusRequest? = null
-    private var localDucked = false
-
     @Volatile var isSharing: Boolean = false
+        private set
+    @Volatile var isReceivingAudio: Boolean = false
         private set
     @Volatile var volume: Float = 0.50f
 
     private var currentDuckGain: Float = 1.0f
     private var lastSpeechMs: Long = 0L
+    @Volatile private var lastActiveSignalMs: Long = 0L
+
+    private data class CaptureSpec(
+        val record: AudioRecord,
+        val sampleRate: Int,
+        val channels: Int
+    )
 
     @RequiresApi(Build.VERSION_CODES.Q)
     @SuppressLint("MissingPermission")
-    fun start(projection: MediaProjection): Boolean {
+    fun start(projection: MediaProjection, onProjectionStopped: (() -> Unit)? = null): Boolean {
         stop()
 
         return try {
+            val cb = object : MediaProjection.Callback() {
+                override fun onStop() {
+                    if (isSharing) {
+                        stop()
+                        onProjectionStopped?.invoke()
+                    }
+                }
+            }
+            projection.registerCallback(cb, mainHandler)
+            projectionCallback = cb
+
             val config = AudioPlaybackCaptureConfiguration.Builder(projection)
                 .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                 .addMatchingUsage(AudioAttributes.USAGE_GAME)
                 .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
                 .build()
 
-            val format = AudioFormat.Builder()
-                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setSampleRate(RideComProtocol.SAMPLE_RATE)
-                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-                .build()
-
-            val frameBytes = RideComProtocol.FRAME_SAMPLES * 2
-            val minBuf = AudioRecord.getMinBufferSize(
-                RideComProtocol.SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT
-            ).coerceAtLeast(frameBytes * 8)
-
-            val record = AudioRecord.Builder()
-                .setAudioFormat(format)
-                .setBufferSizeInBytes(minBuf)
-                .setAudioPlaybackCaptureConfig(config)
-                .build()
-
-            if (record.state != AudioRecord.STATE_INITIALIZED) {
-                record.release()
+            val spec = createBestCaptureRecord(config)
+            if (spec == null) {
+                try { projection.unregisterCallback(cb) } catch (_: Throwable) {}
+                projectionCallback = null
                 projection.stop()
                 return false
             }
@@ -91,24 +98,53 @@ class SystemAudioSharer(context: Context) {
                 writePos = 0
                 available = 0
                 prebuffering = true
+                consecutiveUnderruns = 0
+                consecutiveSilentFrames = 0
+                lastSample = 0
+                lpState = 0f
             }
 
             mediaProjection = projection
-            audioRecord = record
+            audioRecord = spec.record
             running.set(true)
             isSharing = true
+            isReceivingAudio = false
             currentDuckGain = 1.0f
             lastSpeechMs = 0L
+            lastActiveSignalMs = 0L
 
-            record.startRecording()
+            spec.record.startRecording()
 
             captureThread = Thread({
-                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-                val chunk = ShortArray(RideComProtocol.FRAME_SAMPLES)
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                val decimation = (spec.sampleRate / RideComProtocol.SAMPLE_RATE).coerceAtLeast(1)
+                val inFramesPer10Ms = (spec.sampleRate / 100) // e.g. 480 frames @ 48kHz, 160 @ 16kHz
+                val rawChunk = ShortArray(inFramesPer10Ms * spec.channels)
+                val downmixed = ShortArray(RideComProtocol.FRAME_SAMPLES / 2) // 160 samples (10ms @ 16kHz)
+                var consecutiveErrors = 0
+
                 while (running.get()) {
-                    val read = record.read(chunk, 0, chunk.size, AudioRecord.READ_BLOCKING)
-                    if (read > 0) {
-                        writeRing(chunk, read)
+                    val readShorts = try {
+                        spec.record.read(rawChunk, 0, rawChunk.size, AudioRecord.READ_BLOCKING)
+                    } catch (_: Throwable) {
+                        -1
+                    }
+                    if (readShorts > 0) {
+                        consecutiveErrors = 0
+                        val outCount = downconvertTo16kMono(
+                            raw = rawChunk,
+                            readShorts = readShorts,
+                            channels = spec.channels,
+                            decimation = decimation,
+                            out16k = downmixed
+                        )
+                        if (outCount > 0) {
+                            writeRing(downmixed, outCount)
+                        }
+                    } else {
+                        consecutiveErrors++
+                        if (consecutiveErrors > 40) break
+                        try { Thread.sleep(10L) } catch (_: InterruptedException) { break }
                     }
                 }
             }, "RideCom-SystemAudioCapture").apply { start() }
@@ -120,11 +156,102 @@ class SystemAudioSharer(context: Context) {
         }
     }
 
+    @RequiresApi(Build.VERSION_CODES.Q)
+    @SuppressLint("MissingPermission")
+    private fun createBestCaptureRecord(config: AudioPlaybackCaptureConfiguration): CaptureSpec? {
+        // Prefer 48,000 Hz Stereo PCM_16BIT first to match Android/Samsung native AudioOut_1D (AAudio)
+        // and AudioOut_D mixer threads 1:1 without triggering r_submix resampling corruption.
+        val candidates = listOf(
+            48000 to AudioFormat.CHANNEL_IN_STEREO,
+            48000 to AudioFormat.CHANNEL_IN_MONO,
+            16000 to AudioFormat.CHANNEL_IN_MONO
+        )
+        for ((rate, channelMask) in candidates) {
+            val channels = if (channelMask == AudioFormat.CHANNEL_IN_STEREO) 2 else 1
+            val minBuf = AudioRecord.getMinBufferSize(
+                rate,
+                channelMask,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(rate * channels * 2 / 5) // at least 200ms buffer
+
+            val rec = try {
+                val fmt = AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(rate)
+                    .setChannelMask(channelMask)
+                    .build()
+                AudioRecord.Builder()
+                    .setAudioFormat(fmt)
+                    .setBufferSizeInBytes(minBuf)
+                    .setAudioPlaybackCaptureConfig(config)
+                    .build()
+            } catch (_: Throwable) {
+                null
+            }
+            if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
+                return CaptureSpec(rec, rate, channels)
+            }
+            try { rec?.release() } catch (_: Throwable) {}
+        }
+        return null
+    }
+
+    private fun downconvertTo16kMono(
+        raw: ShortArray,
+        readShorts: Int,
+        channels: Int,
+        decimation: Int,
+        out16k: ShortArray
+    ): Int {
+        val totalFrames = readShorts / channels
+        if (totalFrames <= 0) return 0
+
+        if (decimation == 1 && channels == 1) {
+            val n = minOf(totalFrames, out16k.size)
+            System.arraycopy(raw, 0, out16k, 0, n)
+            return n
+        }
+
+        // Anti-aliasing low-pass filter (~6.8 kHz cutoff @ 48 kHz) + 3:1 decimation
+        var outIdx = 0
+        var frameIdx = 0
+        var lp = lpState
+        while (frameIdx + decimation <= totalFrames && outIdx < out16k.size) {
+            var accum = 0f
+            for (d in 0 until decimation) {
+                val base = (frameIdx + d) * channels
+                val mono = if (channels == 2) {
+                    (raw[base].toInt() + raw[base + 1].toInt()) * 0.5f
+                } else {
+                    raw[base].toFloat()
+                }
+                // Smooth 1-pole low-pass before decimation prevents high-frequency aliasing hiss
+                lp += 0.48f * (mono - lp)
+                accum += lp
+            }
+            val avg = (accum / decimation).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            out16k[outIdx++] = avg.toShort()
+            frameIdx += decimation
+        }
+        lpState = lp
+        return outIdx
+    }
+
     private fun writeRing(samples: ShortArray, count: Int) {
+        var peak = 0
+        for (i in 0 until count) {
+            val a = kotlin.math.abs(samples[i].toInt())
+            if (a > peak) peak = a
+        }
+        if (peak > 12) {
+            lastActiveSignalMs = SystemClock.elapsedRealtime()
+            isReceivingAudio = true
+        }
+
         synchronized(ringLock) {
-            // If buffer drifts beyond 140ms (2240 samples), trim gently to 60ms (960 samples)
-            if (available + count > 2240) {
-                val drop = (available + count) - 960
+            // If buffer drifts beyond 240ms (3840 samples), trim gently to 100ms (1600 samples)
+            if (available + count > 3840) {
+                val drop = (available + count) - 1600
                 val actualDrop = minOf(drop, available)
                 readPos = (readPos + actualDrop) % ring.size
                 available -= actualDrop
@@ -136,99 +263,139 @@ class SystemAudioSharer(context: Context) {
                     available++
                 }
             }
-            if (prebuffering && available >= RideComProtocol.FRAME_SAMPLES * 2) {
+            // Prebuffer 80ms (4 frames = 1280 samples) for rock-solid jitter immunity
+            if (prebuffering && available >= RideComProtocol.FRAME_SAMPLES * 4) {
                 prebuffering = false
+                consecutiveUnderruns = 0
             }
         }
     }
 
     /**
      * Pulls the next continuous 20ms frame scaled by volume + smooth auto voice ducking.
-     * Also requests temporary Android AudioFocus ducking so local YouTube/Chrome lowers
-     * volume smoothly in the Android rider's own helmet when either rider speaks.
      */
     fun nextFrame(speechActive: Boolean, nowMs: Long): ShortArray? {
         if (!isSharing) return null
 
+        isReceivingAudio = (lastActiveSignalMs > 0L && (nowMs - lastActiveSignalMs) < 1500L)
+
         if (speechActive) {
             lastSpeechMs = nowMs
         }
-        val shouldDuck = (nowMs - lastSpeechMs) <= 750L
-        updateLocalDucking(shouldDuck)
+        val shouldDuck = lastSpeechMs > 0L && (nowMs - lastSpeechMs) <= 650L
 
         val out = ShortArray(RideComProtocol.FRAME_SAMPLES)
-        val gotSamples: Boolean
         synchronized(ringLock) {
-            if (prebuffering || available < RideComProtocol.FRAME_SAMPLES) {
-                prebuffering = true
-                gotSamples = false
-            } else {
+            if (prebuffering) {
+                return null
+            }
+            if (available >= RideComProtocol.FRAME_SAMPLES) {
+                consecutiveUnderruns = 0
                 for (i in 0 until RideComProtocol.FRAME_SAMPLES) {
                     out[i] = ring[readPos]
                     readPos = (readPos + 1) % ring.size
                 }
                 available -= RideComProtocol.FRAME_SAMPLES
-                gotSamples = true
+                lastSample = out[RideComProtocol.FRAME_SAMPLES - 1]
+            } else if (available > 0) {
+                consecutiveUnderruns = 0
+                val toRead = available
+                for (i in 0 until toRead) {
+                    out[i] = ring[readPos]
+                    readPos = (readPos + 1) % ring.size
+                }
+                available = 0
+                var hold = out[toRead - 1].toFloat()
+                for (i in toRead until RideComProtocol.FRAME_SAMPLES) {
+                    hold *= 0.85f
+                    out[i] = hold.toInt().toShort()
+                }
+                lastSample = out[RideComProtocol.FRAME_SAMPLES - 1]
+            } else {
+                consecutiveUnderruns++
+                if (consecutiveUnderruns >= 5) {
+                    prebuffering = true
+                    return null
+                }
+                var hold = lastSample.toFloat()
+                for (i in 0 until RideComProtocol.FRAME_SAMPLES) {
+                    hold *= 0.80f
+                    out[i] = hold.toInt().toShort()
+                }
+                lastSample = 0
             }
         }
-        if (!gotSamples) return null
 
-        val targetDuck = if (shouldDuck) 0.15f else 1.0f
-        // Fast attack (duck down in ~40ms), silky release (~500ms)
-        val alpha = if (targetDuck < currentDuckGain) 0.45f else 0.05f
+        val targetDuck = if (shouldDuck) 0.25f else 1.0f
+        val alpha = if (targetDuck < currentDuckGain) 0.35f else 0.06f
         currentDuckGain += (targetDuck - currentDuckGain) * alpha
 
-        val gain = volume.coerceIn(0f, 1.0f) * currentDuckGain
-        var energySum = 0L
+        // Headroom-safe gain (max 0.92f) prevents digital clipping distortion on loud Spotify masters
+        val gain = (volume.coerceIn(0.05f, 1.0f) * 0.92f) * currentDuckGain
+        var peakAbs = 0
         for (i in out.indices) {
             val v = (out[i] * gain).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
             out[i] = v
-            energySum += kotlin.math.abs(v.toInt())
+            val a = kotlin.math.abs(v.toInt())
+            if (a > peakAbs) peakAbs = a
         }
-        // Only skip transmitting if completely digital-silent (YouTube paused)
-        return if (energySum > 64L) out else null
-    }
 
-    private fun updateLocalDucking(duck: Boolean) {
-        if (duck == localDucked) return
-        localDucked = duck
-        try {
-            if (duck) {
-                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build()
-                    )
-                    .build()
-                duckFocusRequest = req
-                audioManager.requestAudioFocus(req)
-            } else {
-                duckFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
-                duckFocusRequest = null
-            }
-        } catch (_: Throwable) {}
+        return if (peakAbs > 6) {
+            consecutiveSilentFrames = 0
+            out
+        } else {
+            consecutiveSilentFrames++
+            if (consecutiveSilentFrames <= 25) out else null
+        }
     }
 
     fun stop() {
         running.set(false)
         isSharing = false
-        updateLocalDucking(false)
+        isReceivingAudio = false
         try { audioRecord?.stop() } catch (_: Throwable) {}
-        captureThread?.join(300)
+        captureThread?.interrupt()
+        captureThread?.join(250)
         captureThread = null
         try { audioRecord?.release() } catch (_: Throwable) {}
         audioRecord = null
-        try { mediaProjection?.stop() } catch (_: Throwable) {}
+        val proj = mediaProjection
+        val cb = projectionCallback
         mediaProjection = null
+        projectionCallback = null
+        if (proj != null) {
+            if (cb != null) {
+                try { proj.unregisterCallback(cb) } catch (_: Throwable) {}
+            }
+            try { proj.stop() } catch (_: Throwable) {}
+        }
         synchronized(ringLock) {
             readPos = 0
             writePos = 0
             available = 0
             prebuffering = true
+            consecutiveUnderruns = 0
+            consecutiveSilentFrames = 0
+            lastSample = 0
+            lpState = 0f
         }
         currentDuckGain = 1.0f
         lastSpeechMs = 0L
+        lastActiveSignalMs = 0L
+    }
+
+    companion object {
+        fun mixInto(target: ShortArray, music: ShortArray) {
+            for (i in target.indices) {
+                // Soft-knee saturating mixer prevents harsh clipping when voice + music peak together
+                val sum = target[i].toInt() + music[i].toInt()
+                val clamped = when {
+                    sum > 29000 -> 29000 + ((sum - 29000) / 4)
+                    sum < -29000 -> -29000 + ((sum + 29000) / 4)
+                    else -> sum
+                }
+                target[i] = clamped.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            }
+        }
     }
 }

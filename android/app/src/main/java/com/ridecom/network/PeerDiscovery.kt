@@ -3,13 +3,17 @@ package com.ridecom.network
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import com.ridecom.protocol.RideComProtocol
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class DiscoveredPeer(
     val name: String,
@@ -18,18 +22,46 @@ data class DiscoveredPeer(
 )
 
 class PeerDiscovery(context: Context) {
-    private val nsdManager = context.getSystemService(Context.NSD_SERVICE) as NsdManager
+    private val appContext = context.applicationContext
+    private val nsdManager = appContext.getSystemService(Context.NSD_SERVICE) as NsdManager
+    private val wifiManager = appContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+    private var multicastLock: WifiManager.MulticastLock? = null
+
     private var regListener: NsdManager.RegistrationListener? = null
     private var discListener: NsdManager.DiscoveryListener? = null
+    @Volatile
     private var registeredName: String? = null
+
+    private val resolveQueue = ConcurrentLinkedQueue<NsdServiceInfo>()
+    private val resolving = AtomicBoolean(false)
 
     private val _peers = MutableStateFlow<List<DiscoveredPeer>>(emptyList())
     val peers: StateFlow<List<DiscoveredPeer>> = _peers.asStateFlow()
 
     fun start(deviceName: String, port: Int = RideComProtocol.DEFAULT_PORT) {
         stop()
+        acquireMulticastLock()
         registerService(deviceName, port)
         startDiscovery()
+    }
+
+    private fun acquireMulticastLock() {
+        try {
+            val lock = wifiManager.createMulticastLock("RideCom::mDNSLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+            multicastLock = lock
+        } catch (_: Throwable) {}
+    }
+
+    private fun releaseMulticastLock() {
+        try {
+            if (multicastLock?.isHeld == true) {
+                multicastLock?.release()
+            }
+        } catch (_: Throwable) {}
+        multicastLock = null
     }
 
     private fun registerService(deviceName: String, port: Int) {
@@ -57,10 +89,10 @@ class PeerDiscovery(context: Context) {
             override fun onDiscoveryStarted(regType: String) {}
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
                 if (serviceInfo.serviceName == registeredName) return
-                resolveService(serviceInfo)
+                enqueueResolve(serviceInfo)
             }
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-                _peers.value = _peers.value.filterNot { it.name == serviceInfo.serviceName }
+                _peers.update { list -> list.filterNot { it.name == serviceInfo.serviceName } }
             }
             override fun onDiscoveryStopped(serviceType: String) {}
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
@@ -76,24 +108,48 @@ class PeerDiscovery(context: Context) {
         } catch (_: Throwable) {}
     }
 
+    private fun enqueueResolve(serviceInfo: NsdServiceInfo) {
+        resolveQueue.offer(serviceInfo)
+        drainResolveQueue()
+    }
+
     @Suppress("DEPRECATION")
-    private fun resolveService(serviceInfo: NsdServiceInfo) {
+    private fun drainResolveQueue() {
+        if (!resolving.compareAndSet(false, true)) return
+        val next = resolveQueue.poll()
+        if (next == null) {
+            resolving.set(false)
+            return
+        }
         try {
-            nsdManager.resolveService(serviceInfo, object : NsdManager.ResolveListener {
-                override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {}
+            nsdManager.resolveService(next, object : NsdManager.ResolveListener {
+                override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+                    resolving.set(false)
+                    drainResolveQueue()
+                }
+
                 override fun onServiceResolved(info: NsdServiceInfo) {
-                    val hostAddr = info.host?.hostAddress ?: return
+                    val hostAddr = info.host?.hostAddress
                     val localIp = getLocalWifiIp()
-                    if (hostAddr == localIp) return
-                    val peer = DiscoveredPeer(info.serviceName, hostAddr, info.port)
-                    val current = _peers.value.filterNot { it.host == hostAddr }
-                    _peers.value = current + peer
+                    if (!hostAddr.isNullOrBlank() && hostAddr != localIp && info.serviceName != registeredName) {
+                        val peer = DiscoveredPeer(info.serviceName, hostAddr, info.port)
+                        _peers.update { current ->
+                            current.filterNot { it.host == hostAddr || it.name == info.serviceName } + peer
+                        }
+                    }
+                    resolving.set(false)
+                    drainResolveQueue()
                 }
             })
-        } catch (_: Throwable) {}
+        } catch (_: Throwable) {
+            resolving.set(false)
+            drainResolveQueue()
+        }
     }
 
     fun stop() {
+        resolveQueue.clear()
+        resolving.set(false)
         regListener?.let {
             try { nsdManager.unregisterService(it) } catch (_: Throwable) {}
         }
@@ -102,6 +158,7 @@ class PeerDiscovery(context: Context) {
         }
         regListener = null
         discListener = null
+        releaseMulticastLock()
         _peers.value = emptyList()
     }
 

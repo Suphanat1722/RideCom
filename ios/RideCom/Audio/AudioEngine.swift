@@ -13,9 +13,11 @@ enum AudioRouteKind: String {
 final class AudioEngine {
     private let engine = AVAudioEngine()
     private let canonicalFormat: AVAudioFormat
+    private let captureFrameBuffer: AVAudioPCMBuffer
 
     private var sourceNode: AVAudioSourceNode?
     private var converter: AVAudioConverter?
+    private let captureLock = NSLock()
     private var captureAccum: [Float] = []
 
     // Render-thread ring buffer for exact 20ms frame pulling
@@ -32,10 +34,14 @@ final class AudioEngine {
     private var onRouteChanged: ((AudioRouteKind) -> Void)?
 
     init() {
-        self.canonicalFormat = AVAudioFormat(
+        let fmt = AVAudioFormat(
             standardFormatWithSampleRate: RideComProtocol.sampleRate,
             channels: RideComProtocol.channels
         )!
+        self.canonicalFormat = fmt
+        let frameCap = AVAudioFrameCount(RideComProtocol.frameSamples)
+        self.captureFrameBuffer = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frameCap)!
+        self.captureFrameBuffer.frameLength = frameCap
     }
 
     func start(
@@ -49,8 +55,14 @@ final class AudioEngine {
         self.onCaptureFrame = onCaptureFrame
         self.onNeedPlaybackFrame = onNeedPlaybackFrame
         self.onRouteChanged = onRouteChanged
-        self.captureAccum.removeAll(keepingCapacity: true)
-        self.renderOffset = RideComProtocol.frameSamples
+
+        captureLock.lock()
+        captureAccum.removeAll(keepingCapacity: true)
+        captureLock.unlock()
+
+        renderLock.lock()
+        renderOffset = RideComProtocol.frameSamples
+        renderLock.unlock()
 
         try configureSession(preferBluetooth: preferBluetooth)
         registerNotifications()
@@ -83,17 +95,17 @@ final class AudioEngine {
             sourceNode = nil
         }
         engine.reset()
+
+        captureLock.lock()
         converter = nil
         captureAccum.removeAll(keepingCapacity: false)
+        captureLock.unlock()
 
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     private func configureSession(preferBluetooth: Bool) throws {
         let session = AVAudioSession.sharedInstance()
-        // Always include .defaultToSpeaker so when NO Bluetooth helmet is connected,
-        // audio plays clearly on loudspeaker instead of the quiet earpiece receiver.
-        // When Bluetooth HFP IS connected, iOS still routes automatically to Bluetooth.
         var options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .mixWithOthers]
         if preferBluetooth {
             options.insert(.allowBluetooth)
@@ -138,7 +150,14 @@ final class AudioEngine {
         engine.mainMixerNode.outputVolume = 1.0
 
         let hwFormat = inputNode.outputFormat(forBus: 0)
+        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
+            throw NSError(domain: "RideCom.AudioEngine", code: -2, userInfo: [NSLocalizedDescriptionKey: "Audio input route is temporarily unavailable"])
+        }
+
+        captureLock.lock()
         converter = AVAudioConverter(from: hwFormat, to: canonicalFormat)
+        captureAccum.removeAll(keepingCapacity: true)
+        captureLock.unlock()
 
         let tapBufferSize = AVAudioFrameCount(max(256, Int(hwFormat.sampleRate * 0.02)))
         inputNode.removeTap(onBus: 0)
@@ -189,17 +208,24 @@ final class AudioEngine {
     }
 
     private func handleCapturedBuffer(_ inputBuffer: AVAudioPCMBuffer) {
-        guard let converter = converter else { return }
+        guard inputBuffer.format.sampleRate > 0 else { return }
+
+        captureLock.lock()
+        guard let activeConverter = converter else {
+            captureLock.unlock()
+            return
+        }
 
         let ratio = canonicalFormat.sampleRate / inputBuffer.format.sampleRate
         let expectedFrames = AVAudioFrameCount(ceil(Double(inputBuffer.frameLength) * ratio)) + 16
         guard let outBuffer = AVAudioPCMBuffer(pcmFormat: canonicalFormat, frameCapacity: expectedFrames) else {
+            captureLock.unlock()
             return
         }
 
         var error: NSError?
         var consumed = false
-        converter.convert(to: outBuffer, error: &error) { _, outStatus in
+        activeConverter.convert(to: outBuffer, error: &error) { _, outStatus in
             if consumed {
                 outStatus.pointee = .noDataNow
                 return nil
@@ -209,27 +235,32 @@ final class AudioEngine {
             return inputBuffer
         }
 
-        guard error == nil, let channelData = outBuffer.floatChannelData?[0] else { return }
+        guard error == nil, let channelData = outBuffer.floatChannelData?[0] else {
+            captureLock.unlock()
+            return
+        }
         let count = Int(outBuffer.frameLength)
-        guard count > 0 else { return }
+        guard count > 0 else {
+            captureLock.unlock()
+            return
+        }
 
         captureAccum.append(contentsOf: UnsafeBufferPointer(start: channelData, count: count))
 
         let frameLen = RideComProtocol.frameSamples
         while captureAccum.count >= frameLen {
-            guard let frameBuf = AVAudioPCMBuffer(
-                pcmFormat: canonicalFormat,
-                frameCapacity: AVAudioFrameCount(frameLen)
-            ) else { break }
-            frameBuf.frameLength = AVAudioFrameCount(frameLen)
-            if let dst = frameBuf.floatChannelData?[0] {
+            captureFrameBuffer.frameLength = AVAudioFrameCount(frameLen)
+            if let dst = captureFrameBuffer.floatChannelData?[0] {
                 captureAccum.withUnsafeBufferPointer { src in
                     dst.update(from: src.baseAddress!, count: frameLen)
                 }
             }
             captureAccum.removeFirst(frameLen)
-            onCaptureFrame?(frameBuf)
+            captureLock.unlock()
+            onCaptureFrame?(captureFrameBuffer)
+            captureLock.lock()
         }
+        captureLock.unlock()
     }
 
     private func registerNotifications() {
@@ -253,12 +284,15 @@ final class AudioEngine {
               let typeVal = info[AVAudioSessionInterruptionTypeKey] as? UInt,
               let type = AVAudioSession.InterruptionType(rawValue: typeVal) else { return }
 
-        if type == .ended && isRunning {
-            try? configureSession(preferBluetooth: preferBluetooth)
-            if !engine.isRunning {
-                try? startEngineGraph()
+        if type == .ended {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.isRunning else { return }
+                try? self.configureSession(preferBluetooth: self.preferBluetooth)
+                if !self.engine.isRunning {
+                    try? self.startEngineGraph()
+                }
+                self.updateRouteState()
             }
-            updateRouteState()
         }
     }
 

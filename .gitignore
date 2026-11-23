@@ -2,6 +2,7 @@
 android/.gradle/
 android/build/
 android/app/build/
+android/app/.cxx/
 android/local.properties
 android/.idea/
 android/*.iml
@@ -26,6 +27,11 @@ __pycache__/
 pc/bin/
 pc/obj/
 pc/publish/
+
+# Temporary root tools (local only)
+.root-tools/
+pc/เตรียมไฟล์ root/
+pc/root_files/
 
 # OS / Editor
 .DS_Store

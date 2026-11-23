@@ -1,6 +1,7 @@
 #include <jni.h>
 #include <cstdint>
 #include "opus.h"
+#include "wind_dsp.h"
 
 extern "C" {
 
@@ -21,7 +22,7 @@ Java_com_ridecom_codec_OpusCodec_nativeCreateEncoder(
     opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(5));
     opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
     opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC(1));
-    opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(15));
+    opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(20));
     opus_encoder_ctl(enc, OPUS_SET_DTX(0));
     return reinterpret_cast<jlong>(enc);
 }
@@ -61,10 +62,12 @@ Java_com_ridecom_codec_OpusCodec_nativeSetMusicMode(
         auto* enc = reinterpret_cast<OpusEncoder*>(handle);
         if (musicMode) {
             opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_AUTO));
-            opus_encoder_ctl(enc, OPUS_SET_BITRATE(40000));
+            opus_encoder_ctl(enc, OPUS_SET_BITRATE(36000));
+            opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(6));
         } else {
             opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
             opus_encoder_ctl(enc, OPUS_SET_BITRATE(voiceBitrateBps));
+            opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(5));
         }
     }
 }
@@ -79,9 +82,15 @@ Java_com_ridecom_codec_OpusCodec_nativeEncode(
     jbyteArray outArray
 ) {
     if (handle == 0L || pcmArray == nullptr || outArray == nullptr) return -1;
+    if (frameSamples <= 0 || env->GetArrayLength(pcmArray) < frameSamples) return -1;
 
     jshort* pcm = env->GetShortArrayElements(pcmArray, nullptr);
+    if (pcm == nullptr) return -1;
     jbyte* out = env->GetByteArrayElements(outArray, nullptr);
+    if (out == nullptr) {
+        env->ReleaseShortArrayElements(pcmArray, pcm, JNI_ABORT);
+        return -1;
+    }
     jsize maxBytes = env->GetArrayLength(outArray);
 
     int encoded = opus_encode(
@@ -135,11 +144,17 @@ Java_com_ridecom_codec_OpusCodec_nativeDecode(
     jboolean decodeFec
 ) {
     if (handle == 0L || outPcmArray == nullptr) return -1;
+    if (frameSamples <= 0 || env->GetArrayLength(outPcmArray) < frameSamples) return -1;
 
-    jbyte* packet = (packetArray != nullptr && packetLen > 0)
-        ? env->GetByteArrayElements(packetArray, nullptr)
-        : nullptr;
+    const bool hasPacket = (packetArray != nullptr && packetLen > 0 && packetLen <= env->GetArrayLength(packetArray));
+    jbyte* packet = hasPacket ? env->GetByteArrayElements(packetArray, nullptr) : nullptr;
     jshort* outPcm = env->GetShortArrayElements(outPcmArray, nullptr);
+    if (outPcm == nullptr) {
+        if (packet != nullptr) {
+            env->ReleaseByteArrayElements(packetArray, packet, JNI_ABORT);
+        }
+        return -1;
+    }
 
     int decoded = opus_decode(
         reinterpret_cast<OpusDecoder*>(handle),
@@ -155,6 +170,57 @@ Java_com_ridecom_codec_OpusCodec_nativeDecode(
     }
     env->ReleaseShortArrayElements(outPcmArray, outPcm, 0);
     return decoded;
+}
+
+// =========================================================================
+// Motorcycle Wind-Noise Killer DSP JNI
+// =========================================================================
+
+JNIEXPORT jlong JNICALL
+Java_com_ridecom_audio_WindDsp_nativeCreate(JNIEnv*, jobject, jint mode) {
+    auto* dsp = new ridecom::MotorcycleWindDsp();
+    dsp->setMode(static_cast<ridecom::WindMode>(mode));
+    return reinterpret_cast<jlong>(dsp);
+}
+
+JNIEXPORT void JNICALL
+Java_com_ridecom_audio_WindDsp_nativeDestroy(JNIEnv*, jobject, jlong handle) {
+    if (handle != 0L) {
+        delete reinterpret_cast<ridecom::MotorcycleWindDsp*>(handle);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_ridecom_audio_WindDsp_nativeSetMode(JNIEnv*, jobject, jlong handle, jint mode) {
+    if (handle != 0L) {
+        reinterpret_cast<ridecom::MotorcycleWindDsp*>(handle)
+            ->setMode(static_cast<ridecom::WindMode>(mode));
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_ridecom_audio_WindDsp_nativeProcess(
+    JNIEnv* env,
+    jobject,
+    jlong handle,
+    jshortArray pcmArray,
+    jfloatArray statsOut
+) {
+    if (handle == 0L || pcmArray == nullptr) return;
+    auto* dsp = reinterpret_cast<ridecom::MotorcycleWindDsp*>(handle);
+    jsize len = env->GetArrayLength(pcmArray);
+    if (len <= 0) return;
+    jshort* pcm = env->GetShortArrayElements(pcmArray, nullptr);
+    if (pcm == nullptr) return;
+
+    dsp->processFrame(reinterpret_cast<int16_t*>(pcm), static_cast<int>(len));
+
+    env->ReleaseShortArrayElements(pcmArray, pcm, 0);
+
+    if (statsOut != nullptr && env->GetArrayLength(statsOut) >= 2) {
+        jfloat stats[2] = { dsp->lastSpeechBandDb(), dsp->lastNoiseFloorDb() };
+        env->SetFloatArrayRegion(statsOut, 0, 2, stats);
+    }
 }
 
 } // extern "C"

@@ -13,20 +13,39 @@ final class IntercomController: ObservableObject {
     @Published var pttPressed = false
     @Published var voxOpen = false
     @Published var inputLevelDb: Float = -90.0
-    @Published var voxThresholdDb: Float = -58.0 {
+    @Published var noiseFloorDb: Float = -58.0
+    @Published var effectiveGateDb: Float = -54.0
+    @Published var voxThresholdDb: Float = -54.0 {
         didSet {
             voxGate.thresholdDb = voxThresholdDb
+            effectiveGateDb = voxGate.effectiveThresholdDb(windMode: windMode, noiseFloorDb: noiseFloorDb)
             UserDefaults.standard.set(voxThresholdDb, forKey: "ridecom_vox_db")
+        }
+    }
+    @Published var windMode: WindMode = .cruise {
+        didSet {
+            windDsp.setMode(windMode)
+            stateLock.lock()
+            txWindMode = windMode
+            stateLock.unlock()
+            effectiveGateDb = voxGate.effectiveThresholdDb(windMode: windMode, noiseFloorDb: noiseFloorDb)
+            UserDefaults.standard.set(windMode.rawValue, forKey: "ridecom_wind_mode")
         }
     }
     @Published var rttMs = 0
     @Published var packetLossPct: Float = 0.0
-    @Published var bufferMs = 40
-    @Published var jitterPreset: JitterPreset = .balanced {
+    @Published var bufferMs = 60
+    @Published var jitterPreset: JitterPreset = .auto {
         didSet {
-            jitterBuffer.setPreset(jitterPreset)
-            bufferMs = jitterBuffer.currentBufferMs()
+            voiceJitterBuffer.setPreset(jitterPreset)
+            bufferMs = voiceJitterBuffer.currentBufferMs()
             UserDefaults.standard.set(jitterPreset.rawValue, forKey: "ridecom_jitter_preset")
+        }
+    }
+    @Published var bitrateKbps: Int = 24 {
+        didSet {
+            voiceCodec?.setBitrate(bitrateKbps * 1000)
+            UserDefaults.standard.set(bitrateKbps, forKey: "ridecom_bitrate_kbps")
         }
     }
     @Published var audioRoute: AudioRouteKind = .speaker
@@ -48,6 +67,7 @@ final class IntercomController: ObservableObject {
     @Published var musicLoaded = false
     @Published var musicPlaying = false
     @Published var musicTrackTitle = ""
+    @Published var remoteMusicPlaying = false
     @Published var musicVolume: Float = 0.35 {
         didSet {
             musicSharer.volume = musicVolume
@@ -58,20 +78,31 @@ final class IntercomController: ObservableObject {
     let discovery = PeerDiscovery()
 
     private let audioEngine = AudioEngine()
-    private let jitterBuffer = JitterBuffer()
+    private let voiceJitterBuffer = JitterBuffer()
+    private let musicJitterBuffer = JitterBuffer()
     private let voxGate = VoxGate()
+    private let windDsp = WindDsp(initialMode: .cruise)
     private let cueMixer = AudioCueMixer()
     private let musicSharer = MusicSharer()
-    private var opusCodec: OpusCodec?
+    private var voiceCodec: OpusCodec?
+    private var musicCodec: OpusCodec?
     private var udpManager: UdpIntercomManager?
 
     private let stateLock = NSLock()
     private var txMuted = false
     private var txPttMode = false
     private var txPttPressed = false
+    private var txWindMode: WindMode = .cruise
+    private var wasTransmittingVoice = false
+    private var wasTransmittingMusic = false
+    private var consecutiveVoicePlc = 0
+    private var consecutiveMusicPlc = 0
     private var wasPeerConnected = false
-    private var wasPlayingRemote = false
-    private var lastRemoteAudioMs: Double = 0
+    private var wasPlayingRemoteVoice = false
+    private var wasPlayingRemoteMusic = false
+    private var rxMusicDuckGain: Float = 1.0
+    private var lastRemoteVoiceMs: Double = 0
+    private var lastRemoteMusicMs: Double = 0
     private var localMusicQueue: [[Float]] = []
     private var uiTick = 0
 
@@ -86,9 +117,19 @@ final class IntercomController: ObservableObject {
         if ud.object(forKey: "ridecom_vox_db") != nil {
             voxThresholdDb = ud.float(forKey: "ridecom_vox_db")
         }
+        if ud.object(forKey: "ridecom_wind_mode") != nil,
+           let mode = WindMode(rawValue: ud.integer(forKey: "ridecom_wind_mode")) {
+            windMode = mode
+        }
         if let savedPreset = ud.string(forKey: "ridecom_jitter_preset"),
            let preset = JitterPreset(rawValue: savedPreset) {
             jitterPreset = preset
+        }
+        if ud.object(forKey: "ridecom_bitrate_kbps") != nil {
+            let savedBr = ud.integer(forKey: "ridecom_bitrate_kbps")
+            if [16, 24, 32].contains(savedBr) {
+                bitrateKbps = savedBr
+            }
         }
         if ud.object(forKey: "ridecom_audio_cues") != nil {
             audioCuesEnabled = ud.bool(forKey: "ridecom_audio_cues")
@@ -98,8 +139,12 @@ final class IntercomController: ObservableObject {
         }
 
         voxGate.thresholdDb = voxThresholdDb
-        jitterBuffer.setPreset(jitterPreset)
-        bufferMs = jitterBuffer.currentBufferMs()
+        windDsp.setMode(windMode)
+        txWindMode = windMode
+        effectiveGateDb = voxGate.effectiveThresholdDb(windMode: windMode, noiseFloorDb: noiseFloorDb)
+        voiceJitterBuffer.setPreset(jitterPreset)
+        musicJitterBuffer.setPreset(.stable)
+        bufferMs = voiceJitterBuffer.currentBufferMs()
         cueMixer.enabled = audioCuesEnabled
         musicSharer.volume = musicVolume
 
@@ -109,6 +154,18 @@ final class IntercomController: ObservableObject {
     func refreshNetwork() {
         localIp = PeerDiscovery.getLocalWifiIp()
         discovery.start(deviceName: deviceName)
+    }
+
+    private nonisolated func pushUnpacked(packet: RideComPacket, to targetBuffer: JitterBuffer) {
+        let (primary, redundantPrev) = RideComProtocol.unpackDualFrame(payload: packet.payload, flags: packet.flags)
+        if let prev = redundantPrev, !prev.isEmpty {
+            let prevSeq = packet.sequence &- 1
+            let prevFlags = packet.flags & ~RideComProtocol.flagTalkspurtEnd
+            targetBuffer.push(seq: prevSeq, payload: prev, flags: prevFlags)
+        }
+        if !primary.isEmpty {
+            targetBuffer.push(seq: packet.sequence, payload: primary, flags: packet.flags)
+        }
     }
 
     func start(targetIp: String?) {
@@ -121,18 +178,36 @@ final class IntercomController: ObservableObject {
         }
 
         do {
-            let codec = try OpusCodec()
-            opusCodec = codec
-            jitterBuffer.reset()
-            jitterBuffer.setPreset(jitterPreset)
+            let vCodec = try OpusCodec(bitrateBps: bitrateKbps * 1000)
+            let mCodec = try OpusCodec(bitrateBps: 36000)
+            mCodec.setMusicMode(true)
+            voiceCodec = vCodec
+            musicCodec = mCodec
+
+            voiceJitterBuffer.reset()
+            voiceJitterBuffer.setPreset(jitterPreset)
+            musicJitterBuffer.reset()
+            musicJitterBuffer.setPreset(.stable)
             voxGate.thresholdDb = voxThresholdDb
+            windDsp.setMode(windMode)
             cueMixer.enabled = audioCuesEnabled
             cueMixer.clear()
 
             stateLock.lock()
+            txMuted = muted
+            txPttMode = pttMode
+            txPttPressed = pttPressed
+            txWindMode = windMode
+            wasTransmittingVoice = false
+            wasTransmittingMusic = false
+            consecutiveVoicePlc = 0
+            consecutiveMusicPlc = 0
             wasPeerConnected = false
-            wasPlayingRemote = false
-            lastRemoteAudioMs = 0
+            wasPlayingRemoteVoice = false
+            wasPlayingRemoteMusic = false
+            rxMusicDuckGain = 1.0
+            lastRemoteVoiceMs = 0
+            lastRemoteMusicMs = 0
             localMusicQueue.removeAll()
             stateLock.unlock()
 
@@ -142,7 +217,12 @@ final class IntercomController: ObservableObject {
             try udp.start(
                 targetHost: targetIp,
                 onAudioPacket: { [weak self] packet in
-                    self?.jitterBuffer.push(seq: packet.sequence, payload: packet.payload, flags: packet.flags)
+                    guard let self = self else { return }
+                    self.pushUnpacked(packet: packet, to: self.voiceJitterBuffer)
+                },
+                onMusicPacket: { [weak self] packet in
+                    guard let self = self else { return }
+                    self.pushUnpacked(packet: packet, to: self.musicJitterBuffer)
                 },
                 onPeerUpdate: { [weak self] connected, name, ip, rtt in
                     guard let self = self else { return }
@@ -157,8 +237,8 @@ final class IntercomController: ObservableObject {
                     }
                     self.stateLock.unlock()
 
-                    let loss = self.jitterBuffer.packetLossPercent()
-                    let buf = self.jitterBuffer.currentBufferMs()
+                    let loss = self.voiceJitterBuffer.packetLossPercent()
+                    let buf = self.voiceJitterBuffer.currentBufferMs()
                     Task { @MainActor in
                         self.peerConnected = connected
                         self.peerName = name
@@ -184,7 +264,7 @@ final class IntercomController: ObservableObject {
                     self?.handleCapture(pcmBuffer)
                 },
                 onNeedPlaybackFrame: { [weak self] in
-                    self?.providePlaybackBuffer() ?? codec.makeSilenceBuffer()
+                    self?.providePlaybackBuffer() ?? vCodec.makeSilenceBuffer()
                 },
                 onRouteChanged: { [weak self] route in
                     Task { @MainActor in
@@ -208,10 +288,16 @@ final class IntercomController: ObservableObject {
         audioEngine.stop()
         udpManager?.stop()
         udpManager = nil
-        opusCodec = nil
-        jitterBuffer.reset()
+        voiceCodec = nil
+        musicCodec = nil
+        voiceJitterBuffer.reset()
+        musicJitterBuffer.reset()
 
         stateLock.lock()
+        wasTransmittingVoice = false
+        wasTransmittingMusic = false
+        consecutiveVoicePlc = 0
+        consecutiveMusicPlc = 0
         localMusicQueue.removeAll()
         stateLock.unlock()
 
@@ -224,6 +310,7 @@ final class IntercomController: ObservableObject {
         musicLoaded = false
         musicPlaying = false
         musicTrackTitle = ""
+        remoteMusicPlaying = false
     }
 
     func toggleMute() {
@@ -279,21 +366,35 @@ final class IntercomController: ObservableObject {
         txMuted = muted
         txPttMode = pttMode
         txPttPressed = pttPressed
+        txWindMode = windMode
         stateLock.unlock()
     }
 
     private func handleCapture(_ buffer: AVAudioPCMBuffer) {
-        guard let channel = buffer.floatChannelData?[0] else { return }
-        let gateOpen = voxGate.process(samples: channel, count: Int(buffer.frameLength))
-        let levelDb = voxGate.lastLevelDb
-
         let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
         stateLock.lock()
         let isMuted = txMuted
         let isPttMode = txPttMode
         let isPttHeld = txPttPressed
-        let peerSpeaking = (nowMs - lastRemoteAudioMs) < 450.0
+        let activeWindMode = txWindMode
+        let peerSpeaking = (nowMs - lastRemoteVoiceMs) < 550.0
+        let prevTxVoice = wasTransmittingVoice
+        let prevTxMusic = wasTransmittingMusic
+        let remMusicActive = (nowMs - lastRemoteMusicMs) < 600.0
         stateLock.unlock()
+
+        // 1. Run Motorcycle Wind-Noise Killer DSP
+        windDsp.processInPlace(buffer)
+        let filteredDb = windDsp.lastFilteredDb
+        let floorDb = windDsp.lastNoiseFloorDb
+
+        // 2. Evaluate Adaptive SNR VOX gate
+        let gateOpen = voxGate.processWithDsp(
+            filteredDb: filteredDb,
+            noiseFloorDb: floorDb,
+            windMode: activeWindMode,
+            nowMs: nowMs
+        )
 
         let shouldTxVoice: Bool
         if isMuted {
@@ -304,81 +405,186 @@ final class IntercomController: ObservableObject {
             shouldTxVoice = gateOpen
         }
 
-        let duckThresholdDb = max(voxGate.thresholdDb + 14.0, -38.0)
-        let localSpeakingForDuck = !isMuted && (isPttMode ? isPttHeld : levelDb >= duckThresholdDb)
+        // 3. Transmit Voice Stream (PacketType.audio)
+        if let vCodec = voiceCodec {
+            if shouldTxVoice {
+                stateLock.lock()
+                wasTransmittingVoice = true
+                stateLock.unlock()
+
+                if let opus = vCodec.encode(buffer) {
+                    var flags: UInt8 = RideComProtocol.flagVoiceActive
+                    if isPttMode && isPttHeld {
+                        flags |= RideComProtocol.flagPttActive
+                    }
+                    udpManager?.sendAudio(opusPayload: opus, flags: flags)
+                }
+            } else if prevTxVoice {
+                stateLock.lock()
+                wasTransmittingVoice = false
+                stateLock.unlock()
+
+                let silence = vCodec.makeSilenceBuffer()
+                if let opus = vCodec.encode(silence) {
+                    udpManager?.sendAudio(opusPayload: opus, flags: RideComProtocol.flagTalkspurtEnd)
+                }
+            }
+        }
+
+        // 4. Transmit Music Stream (PacketType.music)
+        let localSpeakingForDuck = shouldTxVoice && filteredDb >= max(floorDb + 3.0, -45.0)
         let musicFrame = musicSharer.nextFrame(voiceActive: localSpeakingForDuck || peerSpeaking)
         if let m = musicFrame {
             stateLock.lock()
             if localMusicQueue.count >= 6 { localMusicQueue.removeFirst() }
             localMusicQueue.append(m)
+            wasTransmittingMusic = true
             stateLock.unlock()
-        }
 
-        if let codec = opusCodec {
-            var txBuffer: AVAudioPCMBuffer?
-            if shouldTxVoice && musicFrame != nil {
-                MusicSharer.mix(musicFrame!, into: buffer)
-                txBuffer = buffer
-            } else if shouldTxVoice {
-                txBuffer = buffer
-            } else if let m = musicFrame {
-                let mbuf = codec.makeSilenceBuffer()
+            if let mCodec = musicCodec {
+                let mbuf = mCodec.makeSilenceBuffer()
                 MusicSharer.mix(m, into: mbuf)
-                txBuffer = mbuf
-            }
-
-            if let sendBuf = txBuffer, let opus = codec.encode(sendBuf) {
-                var flags: UInt8 = shouldTxVoice ? RideComProtocol.flagVoiceActive : 0
-                if isPttMode && isPttHeld {
-                    flags |= RideComProtocol.flagPttActive
+                if let opus = mCodec.encode(mbuf) {
+                    udpManager?.sendMusic(opusPayload: opus, flags: 0)
                 }
-                udpManager?.sendAudio(opusPayload: opus, flags: flags)
+            }
+        } else if prevTxMusic {
+            stateLock.lock()
+            wasTransmittingMusic = false
+            stateLock.unlock()
+
+            if let mCodec = musicCodec {
+                let silence = mCodec.makeSilenceBuffer()
+                if let opus = mCodec.encode(silence) {
+                    udpManager?.sendMusic(opusPayload: opus, flags: RideComProtocol.flagTalkspurtEnd)
+                }
             }
         }
 
         uiTick += 1
-        if uiTick >= 4 {
+        if uiTick >= 3 {
             uiTick = 0
+            let effGate = voxGate.effectiveThresholdDb(windMode: activeWindMode, noiseFloorDb: floorDb)
             Task { @MainActor [weak self] in
-                self?.inputLevelDb = levelDb
+                self?.inputLevelDb = filteredDb
+                self?.noiseFloorDb = floorDb
+                self?.effectiveGateDb = effGate
                 self?.voxOpen = shouldTxVoice
+                self?.remoteMusicPlaying = remMusicActive
             }
         }
     }
 
     private func providePlaybackBuffer() -> AVAudioPCMBuffer {
-        guard let codec = opusCodec else {
+        guard let vCodec = voiceCodec else {
             let fmt = AVAudioFormat(standardFormatWithSampleRate: RideComProtocol.sampleRate, channels: RideComProtocol.channels)!
             let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(RideComProtocol.frameSamples))!
             buf.frameLength = AVAudioFrameCount(RideComProtocol.frameSamples)
             return buf
         }
 
-        let outBuf: AVAudioPCMBuffer
-        var hasRemote = false
-
-        switch jitterBuffer.pop() {
-        case let .frame(payload, flags):
-            if let decoded = codec.decode(payload) {
-                hasRemote = true
-                if (flags & RideComProtocol.flagVoiceActive) != 0 {
-                    stateLock.lock()
-                    lastRemoteAudioMs = ProcessInfo.processInfo.systemUptime * 1000.0
-                    stateLock.unlock()
-                }
-                if !wasPlayingRemote {
-                    AudioCueMixer.applyFade(decoded, fadeIn: true)
-                }
-                outBuf = decoded
-            } else {
-                outBuf = codec.makeSilenceBuffer()
-            }
-        case .missing, .buffering:
-            outBuf = codec.makeSilenceBuffer()
+        let outBuf = AVAudioPCMBuffer(
+            pcmFormat: vCodec.format,
+            frameCapacity: AVAudioFrameCount(RideComProtocol.frameSamples)
+        )!
+        outBuf.frameLength = AVAudioFrameCount(RideComProtocol.frameSamples)
+        if let dst = outBuf.floatChannelData?[0] {
+            dst.initialize(repeating: 0, count: RideComProtocol.frameSamples)
         }
 
-        wasPlayingRemote = hasRemote
+        // 1. Decode Remote Voice Stream
+        var hasRemoteVoice = false
+        switch voiceJitterBuffer.pop() {
+        case let .frame(payload, flags):
+            consecutiveVoicePlc = 0
+            if let decoded = vCodec.decode(payload), let src = decoded.floatChannelData?[0], let dst = outBuf.floatChannelData?[0] {
+                hasRemoteVoice = true
+                if (flags & RideComProtocol.flagVoiceActive) != 0 {
+                    stateLock.lock()
+                    lastRemoteVoiceMs = ProcessInfo.processInfo.systemUptime * 1000.0
+                    stateLock.unlock()
+                }
+                for i in 0..<RideComProtocol.frameSamples { dst[i] = src[i] }
+                if !wasPlayingRemoteVoice {
+                    AudioCueMixer.applyFade(outBuf, fadeIn: true)
+                }
+                if (flags & RideComProtocol.flagTalkspurtEnd) != 0 {
+                    AudioCueMixer.applyFade(outBuf, fadeIn: false)
+                }
+            }
+        case let .fecRecovery(nextPayload):
+            consecutiveVoicePlc = 0
+            if let decoded = vCodec.decodeFec(nextPayload), let src = decoded.floatChannelData?[0], let dst = outBuf.floatChannelData?[0] {
+                hasRemoteVoice = true
+                for i in 0..<RideComProtocol.frameSamples { dst[i] = src[i] }
+                if !wasPlayingRemoteVoice {
+                    AudioCueMixer.applyFade(outBuf, fadeIn: true)
+                }
+            }
+        case .missing:
+            if consecutiveVoicePlc < 3 {
+                consecutiveVoicePlc += 1
+                if let decoded = vCodec.decodePlc(), let src = decoded.floatChannelData?[0], let dst = outBuf.floatChannelData?[0] {
+                    hasRemoteVoice = true
+                    for i in 0..<RideComProtocol.frameSamples { dst[i] = src[i] }
+                    if consecutiveVoicePlc >= 2 {
+                        AudioCueMixer.applyFade(outBuf, fadeIn: false)
+                    }
+                }
+            }
+        case .buffering:
+            consecutiveVoicePlc = 0
+        }
+        wasPlayingRemoteVoice = hasRemoteVoice
 
+        // 2. Decode Remote Music Stream (PacketType.music) with Auto-Ducking
+        var hasRemoteMusic = false
+        var remoteMusicSamples = [Float](repeating: 0, count: RideComProtocol.frameSamples)
+        if let mCodec = musicCodec {
+            switch musicJitterBuffer.pop() {
+            case let .frame(payload, _):
+                consecutiveMusicPlc = 0
+                if let decoded = mCodec.decode(payload), let src = decoded.floatChannelData?[0] {
+                    hasRemoteMusic = true
+                    stateLock.lock()
+                    lastRemoteMusicMs = ProcessInfo.processInfo.systemUptime * 1000.0
+                    stateLock.unlock()
+                    for i in 0..<RideComProtocol.frameSamples { remoteMusicSamples[i] = src[i] }
+                }
+            case let .fecRecovery(nextPayload):
+                consecutiveMusicPlc = 0
+                if let decoded = mCodec.decodeFec(nextPayload), let src = decoded.floatChannelData?[0] {
+                    hasRemoteMusic = true
+                    stateLock.lock()
+                    lastRemoteMusicMs = ProcessInfo.processInfo.systemUptime * 1000.0
+                    stateLock.unlock()
+                    for i in 0..<RideComProtocol.frameSamples { remoteMusicSamples[i] = src[i] }
+                }
+            case .missing:
+                if consecutiveMusicPlc < 3 {
+                    consecutiveMusicPlc += 1
+                    if let decoded = mCodec.decodePlc(), let src = decoded.floatChannelData?[0] {
+                        hasRemoteMusic = true
+                        for i in 0..<RideComProtocol.frameSamples { remoteMusicSamples[i] = src[i] }
+                    }
+                }
+            case .buffering:
+                consecutiveMusicPlc = 0
+            }
+        }
+        wasPlayingRemoteMusic = hasRemoteMusic
+
+        if hasRemoteMusic {
+            let targetDuck: Float = hasRemoteVoice ? 0.30 : 1.0
+            let alpha: Float = targetDuck < rxMusicDuckGain ? 0.35 : 0.06
+            rxMusicDuckGain += (targetDuck - rxMusicDuckGain) * alpha
+            for i in 0..<RideComProtocol.frameSamples {
+                remoteMusicSamples[i] *= rxMusicDuckGain
+            }
+            MusicSharer.mix(remoteMusicSamples, into: outBuf)
+        }
+
+        // 3. Mix local RideDJ music & status chimes
         stateLock.lock()
         let localMusic = localMusicQueue.isEmpty ? nil : localMusicQueue.removeFirst()
         stateLock.unlock()

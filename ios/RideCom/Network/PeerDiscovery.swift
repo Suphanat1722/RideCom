@@ -49,11 +49,16 @@ final class PeerDiscovery: ObservableObject {
 
         nwBrowser.browseResultsChangedHandler = { [weak self] results, _ in
             guard let self = self else { return }
+            var activeNames = Set<String>()
             for result in results {
                 if case let .service(name, _, _, _) = result.endpoint {
                     if name == self.localName { continue }
+                    activeNames.insert(name)
                     self.resolveEndpoint(result.endpoint, name: name)
                 }
+            }
+            DispatchQueue.main.async {
+                self.peers.removeAll { !activeNames.contains($0.name) }
             }
         }
         nwBrowser.start(queue: queue)
@@ -72,9 +77,8 @@ final class PeerDiscovery: ObservableObject {
                     if rawHost != localIp && !rawHost.contains(":") {
                         let peer = DiscoveredPeer(name: name, host: rawHost, port: RideComProtocol.defaultPort)
                         DispatchQueue.main.async {
-                            if !self.peers.contains(where: { $0.host == rawHost }) {
-                                self.peers.append(peer)
-                            }
+                            self.peers.removeAll { $0.host == rawHost || $0.name == name }
+                            self.peers.append(peer)
                         }
                     }
                 }

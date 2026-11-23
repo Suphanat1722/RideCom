@@ -25,6 +25,44 @@ public static class RideComProtocol
     public const int FrameBytes = FrameSamples * 2;
 
     public const byte FlagVoiceActive = 1 << 0;
+    public const byte FlagPttActive = 1 << 1;
+    public const byte FlagFecPresent = 1 << 2;
+    public const byte FlagTalkspurtEnd = 1 << 3;
+
+    public static (byte[] WirePayload, bool HasRedundant) PackDualFrame(byte[] currentOpus, byte[]? prevOpus)
+    {
+        if (prevOpus == null || prevOpus.Length == 0 || currentOpus.Length + prevOpus.Length + 2 > 1200)
+        {
+            return (currentOpus, false);
+        }
+        var buf = new byte[2 + currentOpus.Length + prevOpus.Length];
+        BinaryPrimitives.WriteUInt16BigEndian(buf.AsSpan(0, 2), (ushort)currentOpus.Length);
+        Buffer.BlockCopy(currentOpus, 0, buf, 2, currentOpus.Length);
+        Buffer.BlockCopy(prevOpus, 0, buf, 2 + currentOpus.Length, prevOpus.Length);
+        return (buf, true);
+    }
+
+    public static (byte[] Primary, byte[]? RedundantPrev) UnpackDualFrame(byte[] payload, byte flags)
+    {
+        if ((flags & FlagFecPresent) != 0 && payload.Length >= 4)
+        {
+            int currLen = BinaryPrimitives.ReadUInt16BigEndian(payload.AsSpan(0, 2));
+            if (currLen >= 1 && currLen <= payload.Length - 2)
+            {
+                var curr = new byte[currLen];
+                Buffer.BlockCopy(payload, 2, curr, 0, currLen);
+                byte[]? prev = null;
+                int prevLen = payload.Length - 2 - currLen;
+                if (prevLen > 0)
+                {
+                    prev = new byte[prevLen];
+                    Buffer.BlockCopy(payload, 2 + currLen, prev, 0, prevLen);
+                }
+                return (curr, prev);
+            }
+        }
+        return (payload, null);
+    }
 }
 
 public enum PacketType : byte
@@ -34,7 +72,8 @@ public enum PacketType : byte
     HelloAck = 0x3,
     Ping = 0x4,
     Pong = 0x5,
-    Bye = 0x6
+    Bye = 0x6,
+    Music = 0x7
 }
 
 public sealed record RideComStatus(
@@ -46,25 +85,28 @@ public sealed record RideComStatus(
     float PacketLossPct,
     float InputLevelDb,
     bool VoxOpen,
-    int BufferDepthMs
+    int BufferDepthMs,
+    bool RemoteMusicActive
 );
 
 /// <summary>
 /// Sequence-ordered jitter buffer with configurable pre-buffer, gentle 1-frame catch-up,
-/// and 120ms talkspurt re-sync (absorbs 2.4GHz Wi-Fi/BT bursts without chopping mid-word).
+/// dual-packet redundancy deduplication, and 120ms talkspurt re-sync.
 /// </summary>
 internal sealed class PcJitterBuffer
 {
     private const int Capacity = 64;
-    private readonly (int Seq, byte[] Payload)?[] _slots = new (int, byte[])?[Capacity];
+    private readonly (int Seq, byte[] Payload, byte Flags)?[] _slots = new (int, byte[], byte)?[Capacity];
     private readonly object _lock = new();
 
-    private int _targetFrames = 3; // 60ms default
+    private int _targetFrames = 3;
     private bool _initialized;
     private bool _buffering = true;
     private int _nextReadSeq;
     private int _highestSeenSeq;
     private int _consecutiveMissing;
+    private int _pendingLost;
+    private int _bufferingWaitPops;
 
     public long TotalExpected { get; private set; }
     public long TotalLost { get; private set; }
@@ -81,12 +123,7 @@ internal sealed class PcJitterBuffer
     {
         lock (_lock)
         {
-            Array.Clear(_slots);
-            _initialized = false;
-            _buffering = true;
-            _nextReadSeq = 0;
-            _highestSeenSeq = 0;
-            _consecutiveMissing = 0;
+            RearmUnlocked();
             TotalExpected = 0;
             TotalLost = 0;
         }
@@ -110,7 +147,7 @@ internal sealed class PcJitterBuffer
         }
     }
 
-    public void Push(ushort seq, byte[] payload)
+    public void Push(ushort seq, byte[] payload, byte flags = RideComProtocol.FlagVoiceActive)
     {
         lock (_lock)
         {
@@ -122,36 +159,47 @@ internal sealed class PcJitterBuffer
                 _nextReadSeq = normSeq;
                 _highestSeenSeq = normSeq;
                 _consecutiveMissing = 0;
+                _pendingLost = 0;
+                _bufferingWaitPops = 0;
             }
             else
             {
-                int diff = SeqDiff(normSeq, _nextReadSeq);
-                if (diff < -6 || diff > 40)
+                var existing = _slots[normSeq % Capacity];
+                if (existing.HasValue && existing.Value.Seq == normSeq)
                 {
-                    if (diff > 40 || diff < -40)
-                    {
-                        Array.Clear(_slots);
-                        _nextReadSeq = normSeq;
-                        _highestSeenSeq = normSeq;
-                        _buffering = true;
-                        _consecutiveMissing = 0;
-                    }
-                    else
-                    {
-                        return;
-                    }
+                    return;
                 }
+                int diff = SeqDiff(normSeq, _nextReadSeq);
+                if (diff < -40 || diff > 40)
+                {
+                    Array.Clear(_slots);
+                    _nextReadSeq = normSeq;
+                    _highestSeenSeq = normSeq;
+                    _buffering = true;
+                    _consecutiveMissing = 0;
+                    _pendingLost = 0;
+                    _bufferingWaitPops = 0;
+                }
+                else if (diff < 0)
+                {
+                    return;
+                }
+                else if (_pendingLost > 0)
+                {
+                    CommitPendingLossUnlocked();
+                }
+
                 if (SeqDiff(normSeq, _highestSeenSeq) > 0)
                 {
                     _highestSeenSeq = normSeq;
                 }
             }
-            _slots[normSeq % Capacity] = (normSeq, payload);
+            _slots[normSeq % Capacity] = (normSeq, payload, flags);
         }
     }
 
     /// <summary>
-    /// Returns: 1 = got frame, 0 = missing (use PLC), -1 = buffering/idle (silence).
+    /// Returns: 1 = got frame, 2 = FEC recovery from next frame, 0 = missing (use PLC), -1 = buffering/idle (silence).
     /// </summary>
     public int Pop(out byte[]? payload)
     {
@@ -163,13 +211,20 @@ internal sealed class PcJitterBuffer
             int depth = SeqDiff(_highestSeenSeq, _nextReadSeq) + 1;
             if (_buffering)
             {
-                if (depth >= _targetFrames)
+                if (depth >= _targetFrames || HasTalkspurtEndQueuedUnlocked(depth))
                 {
                     _buffering = false;
                     _consecutiveMissing = 0;
+                    _pendingLost = 0;
+                    _bufferingWaitPops = 0;
                 }
                 else
                 {
+                    _bufferingWaitPops++;
+                    if (_bufferingWaitPops >= 10)
+                    {
+                        RearmUnlocked();
+                    }
                     return -1;
                 }
             }
@@ -186,27 +241,86 @@ internal sealed class PcJitterBuffer
             {
                 _slots[idx] = null;
                 _nextReadSeq = (_nextReadSeq + 1) & 0xFFFF;
+                if (_pendingLost > 0)
+                {
+                    CommitPendingLossUnlocked();
+                }
                 _consecutiveMissing = 0;
                 TotalExpected++;
                 payload = slot.Value.Payload;
+                bool isEnd = (slot.Value.Flags & RideComProtocol.FlagTalkspurtEnd) != 0;
+                if (isEnd && SeqDiff(_highestSeenSeq, _nextReadSeq) < 0)
+                {
+                    RearmUnlocked();
+                }
                 return 1;
             }
 
+            bool newerQueued = SeqDiff(_highestSeenSeq, _nextReadSeq) > 0;
             _consecutiveMissing++;
-            if (_consecutiveMissing >= 6) // 120ms silence => talkspurt ended
+            if (!newerQueued)
             {
-                Array.Clear(_slots);
-                _initialized = false;
-                _buffering = true;
-                _consecutiveMissing = 0;
-                return -1;
+                if (_consecutiveMissing >= 6)
+                {
+                    RearmUnlocked();
+                    return -1;
+                }
+                _pendingLost++;
+                _nextReadSeq = (_nextReadSeq + 1) & 0xFFFF;
+                return 0;
             }
 
+            if (_pendingLost > 0)
+            {
+                CommitPendingLossUnlocked();
+            }
             TotalExpected++;
             TotalLost++;
-            _nextReadSeq = (_nextReadSeq + 1) & 0xFFFF;
+            int peekSeq = (_nextReadSeq + 1) & 0xFFFF;
+            var nextSlot = _slots[peekSeq % Capacity];
+            _nextReadSeq = peekSeq;
+            if (nextSlot.HasValue && nextSlot.Value.Seq == peekSeq)
+            {
+                payload = nextSlot.Value.Payload;
+                return 2;
+            }
             return 0;
         }
+    }
+
+    private void CommitPendingLossUnlocked()
+    {
+        TotalExpected += _pendingLost;
+        TotalLost += _pendingLost;
+        _pendingLost = 0;
+    }
+
+    private bool HasTalkspurtEndQueuedUnlocked(int depth)
+    {
+        if (depth <= 0) return false;
+        int scan = Math.Min(depth, Capacity);
+        for (int i = 0; i < scan; i++)
+        {
+            int sSeq = (_nextReadSeq + i) & 0xFFFF;
+            var s = _slots[sSeq % Capacity];
+            if (s.HasValue && s.Value.Seq == sSeq && (s.Value.Flags & RideComProtocol.FlagTalkspurtEnd) != 0)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void RearmUnlocked()
+    {
+        Array.Clear(_slots);
+        _initialized = false;
+        _buffering = true;
+        _nextReadSeq = 0;
+        _highestSeenSeq = 0;
+        _consecutiveMissing = 0;
+        _pendingLost = 0;
+        _bufferingWaitPops = 0;
     }
 
     private static int SeqDiff(int a, int b)
@@ -219,27 +333,40 @@ internal sealed class PcJitterBuffer
 }
 
 /// <summary>
-/// Hardware-clock pull-driven IWaveProvider.
-/// Eliminates Windows Thread.Sleep(20) 15.6ms timer jitter and BufferedWaveProvider underruns completely.
+/// Dual-Stream Hardware-clock pull-driven IWaveProvider.
+/// Decodes both Voice (PacketType.Audio) and shared Music (PacketType.Music) on separate decoders
+/// with smooth Auto Voice Ducking.
 /// </summary>
 internal sealed class JitterWaveProvider : IWaveProvider
 {
-    private readonly PcJitterBuffer _jitterBuffer;
-    private readonly OpusDecoder _decoder;
+    private readonly PcJitterBuffer _voiceBuffer;
+    private readonly PcJitterBuffer _musicBuffer;
+    private readonly OpusDecoder _voiceDecoder;
+    private readonly OpusDecoder _musicDecoder;
     private readonly object _decodeLock;
-    private readonly short[] _decodeScratch = new short[RideComProtocol.FrameSamples];
+    private readonly short[] _voiceScratch = new short[RideComProtocol.FrameSamples];
+    private readonly short[] _musicScratch = new short[RideComProtocol.FrameSamples];
     private readonly byte[] _frameBytes = new byte[RideComProtocol.FrameBytes];
     private int _frameOffset = RideComProtocol.FrameBytes;
-    private int _consecutivePlc;
-    private bool _wasPlaying;
+    private int _consecutiveVoicePlc;
+    private int _consecutiveMusicPlc;
+    private bool _wasPlayingVoice;
+    private float _musicDuckGain = 1.0f;
 
     public WaveFormat WaveFormat { get; } = new(RideComProtocol.SampleRate, 16, RideComProtocol.Channels);
-    public volatile float Volume = 0.70f;
+    public volatile float Volume = 0.75f;
 
-    public JitterWaveProvider(PcJitterBuffer jitterBuffer, OpusDecoder decoder, object decodeLock)
+    public JitterWaveProvider(
+        PcJitterBuffer voiceBuffer,
+        PcJitterBuffer musicBuffer,
+        OpusDecoder voiceDecoder,
+        OpusDecoder musicDecoder,
+        object decodeLock)
     {
-        _jitterBuffer = jitterBuffer;
-        _decoder = decoder;
+        _voiceBuffer = voiceBuffer;
+        _musicBuffer = musicBuffer;
+        _voiceDecoder = voiceDecoder;
+        _musicDecoder = musicDecoder;
         _decodeLock = decodeLock;
     }
 
@@ -265,67 +392,104 @@ internal sealed class JitterWaveProvider : IWaveProvider
 
     private void FillNextFrame()
     {
-        int status = _jitterBuffer.Pop(out var opus);
-        bool hasAudio = false;
+        bool hasVoice = DecodeStream(_voiceBuffer, _voiceDecoder, _voiceScratch, ref _consecutiveVoicePlc, ref _wasPlayingVoice);
+        bool dummyWasMusic = true;
+        bool hasMusic = DecodeStream(_musicBuffer, _musicDecoder, _musicScratch, ref _consecutiveMusicPlc, ref dummyWasMusic);
 
-        if (status == 1 && opus != null)
+        if (!hasVoice)
         {
-            _consecutivePlc = 0;
-            int decoded;
-            lock (_decodeLock)
-            {
-                decoded = _decoder.Decode(opus, 0, opus.Length, _decodeScratch, 0, RideComProtocol.FrameSamples, false);
-            }
-            if (decoded > 0)
-            {
-                hasAudio = true;
-                if (!_wasPlaying)
-                {
-                    ApplyFade(_decodeScratch, fadeIn: true);
-                }
-            }
+            Array.Clear(_voiceScratch, 0, _voiceScratch.Length);
         }
-        else if (status == 0 && _consecutivePlc < 4)
+
+        if (hasMusic)
         {
-            _consecutivePlc++;
-            int decoded;
-            lock (_decodeLock)
+            float targetDuck = hasVoice ? 0.30f : 1.0f;
+            float alpha = targetDuck < _musicDuckGain ? 0.35f : 0.06f;
+            _musicDuckGain += (targetDuck - _musicDuckGain) * alpha;
+
+            for (int i = 0; i < RideComProtocol.FrameSamples; i++)
             {
-                decoded = _decoder.Decode((byte[]?)null, 0, 0, _decodeScratch, 0, RideComProtocol.FrameSamples, false);
-            }
-            if (decoded > 0)
-            {
-                hasAudio = true;
-                if (_consecutivePlc == 4)
-                {
-                    ApplyFade(_decodeScratch, fadeIn: false);
-                }
+                int m = (int)(_musicScratch[i] * _musicDuckGain);
+                int sum = _voiceScratch[i] + m;
+                if (sum > 29000) sum = 29000 + ((sum - 29000) / 4);
+                else if (sum < -29000) sum = -29000 + ((sum + 29000) / 4);
+                _voiceScratch[i] = (short)Math.Clamp(sum, short.MinValue, short.MaxValue);
             }
         }
 
-        if (hasAudio)
+        if (hasVoice || hasMusic)
         {
-            _wasPlaying = true;
             float vol = Volume;
             if (vol < 0.99f)
             {
                 for (int i = 0; i < RideComProtocol.FrameSamples; i++)
                 {
-                    _decodeScratch[i] = (short)Math.Clamp(_decodeScratch[i] * vol, short.MinValue, short.MaxValue);
+                    _voiceScratch[i] = (short)Math.Clamp(_voiceScratch[i] * vol, short.MinValue, short.MaxValue);
                 }
             }
-            Buffer.BlockCopy(_decodeScratch, 0, _frameBytes, 0, RideComProtocol.FrameBytes);
+            Buffer.BlockCopy(_voiceScratch, 0, _frameBytes, 0, RideComProtocol.FrameBytes);
         }
         else
         {
-            _wasPlaying = false;
             Array.Clear(_frameBytes, 0, _frameBytes.Length);
         }
     }
 
+    private bool DecodeStream(PcJitterBuffer jb, OpusDecoder dec, short[] outPcm, ref int consecutivePlc, ref bool wasPlaying)
+    {
+        int status = jb.Pop(out var opus);
+        bool hasAudio = false;
+
+        if (status == 1 && opus != null)
+        {
+            consecutivePlc = 0;
+            int decoded;
+            lock (_decodeLock)
+            {
+                decoded = dec.Decode(opus, 0, opus.Length, outPcm, 0, RideComProtocol.FrameSamples, false);
+            }
+            if (decoded > 0)
+            {
+                hasAudio = true;
+                if (!wasPlaying) ApplyFade(outPcm, fadeIn: true);
+            }
+        }
+        else if (status == 2 && opus != null)
+        {
+            consecutivePlc = 0;
+            int decoded;
+            lock (_decodeLock)
+            {
+                decoded = dec.Decode(opus, 0, opus.Length, outPcm, 0, RideComProtocol.FrameSamples, true);
+            }
+            if (decoded > 0)
+            {
+                hasAudio = true;
+                if (!wasPlaying) ApplyFade(outPcm, fadeIn: true);
+            }
+        }
+        else if (status == 0 && consecutivePlc < 3)
+        {
+            consecutivePlc++;
+            int decoded;
+            lock (_decodeLock)
+            {
+                decoded = dec.Decode((byte[]?)null, 0, 0, outPcm, 0, RideComProtocol.FrameSamples, false);
+            }
+            if (decoded > 0)
+            {
+                hasAudio = true;
+                if (consecutivePlc >= 2) ApplyFade(outPcm, fadeIn: false);
+            }
+        }
+
+        wasPlaying = hasAudio;
+        return hasAudio;
+    }
+
     private static void ApplyFade(short[] pcm, bool fadeIn)
     {
-        const int ramp = 32; // 2ms smooth ramp eliminates clicks/pops
+        const int ramp = 32;
         for (int i = 0; i < ramp && i < pcm.Length; i++)
         {
             float gain = fadeIn ? (i / (float)ramp) : (1f - i / (float)ramp);
@@ -344,8 +508,10 @@ public sealed class RideComEngine : IDisposable
     private readonly object _peerLock = new();
 
     private readonly OpusEncoder _encoder;
-    private readonly OpusDecoder _decoder;
-    private readonly PcJitterBuffer _jitterBuffer = new();
+    private readonly OpusDecoder _voiceDecoder;
+    private readonly OpusDecoder _musicDecoder;
+    private readonly PcJitterBuffer _voiceBuffer = new();
+    private readonly PcJitterBuffer _musicBuffer = new();
     private JitterWaveProvider? _waveProvider;
 
     private UdpClient? _udp;
@@ -354,21 +520,25 @@ public sealed class RideComEngine : IDisposable
     private CancellationTokenSource? _cts;
 
     private IPEndPoint? _peerEndpoint;
-    private string _peerName = "";
+    private volatile string _peerName = "";
     private long _lastPeerRxMs;
-    private int _rttMs;
-    private ushort _txSeq;
+    private long _lastMusicRxMs;
+    private volatile int _rttMs;
+    private int _txSeq;
+    private byte[]? _prevVoiceOpus;
 
     private readonly List<byte> _captureAccum = new(RideComProtocol.FrameBytes * 4);
     private readonly byte[] _opusScratch = new byte[1276];
+    private readonly short[] _silenceFrame = new short[RideComProtocol.FrameSamples];
 
     private long _lastVoxOpenMs;
-    private float _lastInputDb = -90f;
-    private bool _lastVoxOpen;
+    private volatile float _lastInputDb = -90f;
+    private volatile bool _lastVoxOpen;
+    private bool _wasTransmitting;
 
     public volatile bool Active;
     public volatile bool Muted;
-    public volatile float VoxThresholdDb = -58f;
+    public volatile float VoxThresholdDb = -54f;
     public string LocalName { get; set; } = Environment.MachineName;
 
     public event Action<RideComStatus>? StatusUpdated;
@@ -377,14 +547,17 @@ public sealed class RideComEngine : IDisposable
     {
         _encoder = OpusEncoder.Create(RideComProtocol.SampleRate, RideComProtocol.Channels, OpusApplication.OPUS_APPLICATION_VOIP);
         _encoder.Bitrate = 24000;
-        _encoder.Complexity = 2;
+        _encoder.Complexity = 5;
         _encoder.SignalType = OpusSignal.OPUS_SIGNAL_VOICE;
-        _encoder.UseInbandFEC = false;
+        _encoder.UseInbandFEC = true;
+        _encoder.PacketLossPercent = 20;
 
-        _decoder = OpusDecoder.Create(RideComProtocol.SampleRate, RideComProtocol.Channels);
+        _voiceDecoder = OpusDecoder.Create(RideComProtocol.SampleRate, RideComProtocol.Channels);
+        _musicDecoder = OpusDecoder.Create(RideComProtocol.SampleRate, RideComProtocol.Channels);
+        _musicBuffer.SetTargetFrames(4); // 80ms smooth buffer for incoming music
     }
 
-    public void SetBufferFrames(int frames) => _jitterBuffer.SetTargetFrames(frames);
+    public void SetBufferFrames(int frames) => _voiceBuffer.SetTargetFrames(frames);
 
     public void SetOutputVolume(float volume)
     {
@@ -394,16 +567,20 @@ public sealed class RideComEngine : IDisposable
         }
     }
 
-    public void Start(string? targetIp, int inputDeviceIndex, int outputDeviceIndex, int bufferFrames = 3, float outputVolume = 0.70f)
+    public void Start(string? targetIp, int inputDeviceIndex, int outputDeviceIndex, int bufferFrames = 3, float outputVolume = 0.75f)
     {
         if (Active) return;
 
         _cts = new CancellationTokenSource();
-        _jitterBuffer.Reset();
-        _jitterBuffer.SetTargetFrames(bufferFrames);
+        _voiceBuffer.Reset();
+        _voiceBuffer.SetTargetFrames(bufferFrames);
+        _musicBuffer.Reset();
+        _musicBuffer.SetTargetFrames(4);
         _lastPeerRxMs = 0;
+        _lastMusicRxMs = 0;
         _rttMs = 0;
         _peerName = "";
+        _prevVoiceOpus = null;
         _captureAccum.Clear();
 
         lock (_peerLock)
@@ -413,46 +590,55 @@ public sealed class RideComEngine : IDisposable
                 : null;
         }
 
-        _udp = new UdpClient();
-        _udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-        _udp.Client.Bind(new IPEndPoint(IPAddress.Any, RideComProtocol.DefaultPort));
-
-        var waveFormat = new WaveFormat(RideComProtocol.SampleRate, 16, RideComProtocol.Channels);
-        if (outputDeviceIndex >= 0 && outputDeviceIndex < WaveOut.DeviceCount)
+        try
         {
-            _waveProvider = new JitterWaveProvider(_jitterBuffer, _decoder, _decodeLock)
-            {
-                Volume = Math.Clamp(outputVolume, 0f, 1f)
-            };
+            _udp = new UdpClient();
+            _udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            _udp.EnableBroadcast = true;
+            _udp.Client.Bind(new IPEndPoint(IPAddress.Any, RideComProtocol.DefaultPort));
 
-            _waveOut = new WaveOutEvent
+            var waveFormat = new WaveFormat(RideComProtocol.SampleRate, 16, RideComProtocol.Channels);
+            if (outputDeviceIndex >= 0 && outputDeviceIndex < WaveOut.DeviceCount)
             {
-                DeviceNumber = outputDeviceIndex,
-                DesiredLatency = 60,
-                NumberOfBuffers = 3
-            };
-            _waveOut.Init(_waveProvider);
-            _waveOut.Play();
+                _waveProvider = new JitterWaveProvider(_voiceBuffer, _musicBuffer, _voiceDecoder, _musicDecoder, _decodeLock)
+                {
+                    Volume = Math.Clamp(outputVolume, 0f, 1f)
+                };
+
+                _waveOut = new WaveOutEvent
+                {
+                    DeviceNumber = outputDeviceIndex,
+                    DesiredLatency = 60,
+                    NumberOfBuffers = 3
+                };
+                _waveOut.Init(_waveProvider);
+                _waveOut.Play();
+            }
+
+            if (inputDeviceIndex >= 0 && inputDeviceIndex < WaveInEvent.DeviceCount)
+            {
+                _waveIn = new WaveInEvent
+                {
+                    DeviceNumber = inputDeviceIndex,
+                    WaveFormat = waveFormat,
+                    BufferMilliseconds = RideComProtocol.FrameMs
+                };
+                _waveIn.DataAvailable += OnMicData;
+                _waveIn.StartRecording();
+            }
+
+            Active = true;
+
+            var token = _cts.Token;
+            Task.Run(() => ReceiveLoop(token), token);
+            Task.Run(() => KeepAliveLoop(token), token);
+            EmitStatus();
         }
-
-        if (inputDeviceIndex >= 0 && inputDeviceIndex < WaveInEvent.DeviceCount)
+        catch
         {
-            _waveIn = new WaveInEvent
-            {
-                DeviceNumber = inputDeviceIndex,
-                WaveFormat = waveFormat,
-                BufferMilliseconds = RideComProtocol.FrameMs
-            };
-            _waveIn.DataAvailable += OnMicData;
-            _waveIn.StartRecording();
+            CleanupResources();
+            throw;
         }
-
-        Active = true;
-
-        var token = _cts.Token;
-        Task.Run(() => ReceiveLoop(token), token);
-        Task.Run(() => KeepAliveLoop(token), token);
-        EmitStatus();
     }
 
     public void SendTestTone(int durationMs = 1200)
@@ -480,7 +666,12 @@ public sealed class RideComEngine : IDisposable
                 {
                     var payload = new byte[encodedLen];
                     Buffer.BlockCopy(_opusScratch, 0, payload, 0, encodedLen);
-                    SendPacket(PacketType.Audio, RideComProtocol.FlagVoiceActive, _txSeq++, payload);
+                    byte flags = RideComProtocol.FlagVoiceActive;
+                    if (f == frames - 1)
+                    {
+                        flags |= RideComProtocol.FlagTalkspurtEnd;
+                    }
+                    SendAudioWithRedundancy(flags, payload);
                 }
                 nextTick += RideComProtocol.FrameMs;
                 int wait = (int)(nextTick - _clock.ElapsedMilliseconds);
@@ -495,7 +686,12 @@ public sealed class RideComEngine : IDisposable
         Active = false;
 
         SendControl(PacketType.Bye, Array.Empty<byte>());
+        CleanupResources();
+        EmitStatus();
+    }
 
+    private void CleanupResources()
+    {
         try { _cts?.Cancel(); } catch { }
         try { _waveIn?.StopRecording(); } catch { }
         try { _waveIn?.Dispose(); } catch { }
@@ -508,12 +704,22 @@ public sealed class RideComEngine : IDisposable
         _waveOut = null;
         _waveProvider = null;
         _udp = null;
+        _prevVoiceOpus = null;
         _cts?.Dispose();
         _cts = null;
         _lastInputDb = -90f;
         _lastVoxOpen = false;
+    }
 
-        EmitStatus();
+    private ushort NextTxSeq() => (ushort)(Interlocked.Increment(ref _txSeq) - 1);
+
+    private void SendAudioWithRedundancy(byte flags, byte[] opusPayload)
+    {
+        bool isEnd = (flags & RideComProtocol.FlagTalkspurtEnd) != 0;
+        var (wirePayload, hasRedundant) = RideComProtocol.PackDualFrame(opusPayload, _prevVoiceOpus);
+        _prevVoiceOpus = isEnd ? null : opusPayload;
+        byte finalFlags = hasRedundant ? (byte)(flags | RideComProtocol.FlagFecPresent) : flags;
+        SendPacket(PacketType.Audio, finalFlags, NextTxSeq(), wirePayload);
     }
 
     private void OnMicData(object? sender, WaveInEventArgs e)
@@ -544,14 +750,14 @@ public sealed class RideComEngine : IDisposable
 
             long nowMs = _clock.ElapsedMilliseconds;
             bool gateOpen;
-            if (db >= VoxThresholdDb)
+            if (VoxThresholdDb <= -68f || db >= VoxThresholdDb)
             {
                 _lastVoxOpenMs = nowMs;
                 gateOpen = true;
             }
             else
             {
-                gateOpen = (nowMs - _lastVoxOpenMs) <= 400;
+                gateOpen = (nowMs - _lastVoxOpenMs) <= 500;
             }
 
             bool shouldTx = !Muted && gateOpen;
@@ -559,6 +765,7 @@ public sealed class RideComEngine : IDisposable
 
             if (shouldTx)
             {
+                _wasTransmitting = true;
                 int encodedLen;
                 lock (_encodeLock)
                 {
@@ -568,9 +775,39 @@ public sealed class RideComEngine : IDisposable
                 {
                     var payload = new byte[encodedLen];
                     Buffer.BlockCopy(_opusScratch, 0, payload, 0, encodedLen);
-                    SendPacket(PacketType.Audio, RideComProtocol.FlagVoiceActive, _txSeq++, payload);
+                    SendAudioWithRedundancy(RideComProtocol.FlagVoiceActive, payload);
                 }
             }
+            else if (_wasTransmitting)
+            {
+                _wasTransmitting = false;
+                int encodedLen;
+                lock (_encodeLock)
+                {
+                    encodedLen = _encoder.Encode(_silenceFrame, 0, RideComProtocol.FrameSamples, _opusScratch, 0, _opusScratch.Length);
+                }
+                if (encodedLen > 0)
+                {
+                    var payload = new byte[encodedLen];
+                    Buffer.BlockCopy(_opusScratch, 0, payload, 0, encodedLen);
+                    SendAudioWithRedundancy(RideComProtocol.FlagTalkspurtEnd, payload);
+                }
+            }
+        }
+    }
+
+    private static void PushUnpacked(PcJitterBuffer jb, ushort seq, byte flags, byte[] rawPayload)
+    {
+        var (primary, prev) = RideComProtocol.UnpackDualFrame(rawPayload, flags);
+        if (prev != null && prev.Length > 0)
+        {
+            ushort prevSeq = (ushort)((seq - 1) & 0xFFFF);
+            byte prevFlags = (byte)(flags & ~RideComProtocol.FlagTalkspurtEnd);
+            jb.Push(prevSeq, prev, prevFlags);
+        }
+        if (primary.Length > 0)
+        {
+            jb.Push(seq, primary, flags);
         }
     }
 
@@ -588,6 +825,7 @@ public sealed class RideComEngine : IDisposable
                 byte verType = data[2];
                 if ((verType >> 4) != RideComProtocol.Version) continue;
                 var type = (PacketType)(verType & 0x0F);
+                byte flags = data[3];
 
                 ushort seq = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(4, 2));
                 ushort senderId = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(6, 2));
@@ -596,7 +834,7 @@ public sealed class RideComEngine : IDisposable
                 lock (_peerLock)
                 {
                     _lastPeerRxMs = _clock.ElapsedMilliseconds;
-                    if (_peerEndpoint == null || !_peerEndpoint.Address.Equals(remote.Address))
+                    if (_peerEndpoint == null || !_peerEndpoint.Address.Equals(remote.Address) || _peerEndpoint.Port != remote.Port)
                     {
                         _peerEndpoint = new IPEndPoint(remote.Address, remote.Port);
                     }
@@ -610,12 +848,21 @@ public sealed class RideComEngine : IDisposable
                         {
                             var opus = new byte[payloadLen];
                             Buffer.BlockCopy(data, RideComProtocol.HeaderSize, opus, 0, payloadLen);
-                            _jitterBuffer.Push(seq, opus);
+                            PushUnpacked(_voiceBuffer, seq, flags, opus);
+                        }
+                        break;
+                    case PacketType.Music:
+                        if (payloadLen > 0)
+                        {
+                            _lastMusicRxMs = _clock.ElapsedMilliseconds;
+                            var opus = new byte[payloadLen];
+                            Buffer.BlockCopy(data, RideComProtocol.HeaderSize, opus, 0, payloadLen);
+                            PushUnpacked(_musicBuffer, seq, flags, opus);
                         }
                         break;
                     case PacketType.Hello:
                         _peerName = payloadLen > 0 ? Encoding.UTF8.GetString(data, RideComProtocol.HeaderSize, payloadLen) : remote.Address.ToString();
-                        SendControl(PacketType.HelloAck, Encoding.UTF8.GetBytes(LocalName));
+                        SendPacketTo(PacketType.HelloAck, 0, 0, Encoding.UTF8.GetBytes(LocalName), new IPEndPoint(remote.Address, remote.Port));
                         EmitStatus();
                         break;
                     case PacketType.HelloAck:
@@ -639,7 +886,11 @@ public sealed class RideComEngine : IDisposable
                         }
                         break;
                     case PacketType.Bye:
-                        _lastPeerRxMs = 0;
+                        lock (_peerLock)
+                        {
+                            _lastPeerRxMs = 0;
+                            _rttMs = 0;
+                        }
                         EmitStatus();
                         break;
                 }
@@ -657,29 +908,40 @@ public sealed class RideComEngine : IDisposable
 
     private async Task KeepAliveLoop(CancellationToken token)
     {
+        int tick = 0;
+        var helloBytes = Encoding.UTF8.GetBytes(LocalName);
         while (!token.IsCancellationRequested && Active)
         {
-            bool hasPeer;
-            bool alive;
-            lock (_peerLock)
+            if (tick % 4 == 0)
             {
-                hasPeer = _peerEndpoint != null;
-                alive = _lastPeerRxMs > 0 && (_clock.ElapsedMilliseconds - _lastPeerRxMs) < 3500;
-            }
+                IPEndPoint? target;
+                bool alive;
+                lock (_peerLock)
+                {
+                    target = _peerEndpoint;
+                    alive = _lastPeerRxMs > 0 && (_clock.ElapsedMilliseconds - _lastPeerRxMs) < 3500;
+                }
 
-            if (hasPeer)
-            {
                 if (!alive)
                 {
-                    SendControl(PacketType.Hello, Encoding.UTF8.GetBytes(LocalName));
+                    if (target != null)
+                    {
+                        SendPacketTo(PacketType.Hello, 0, 0, helloBytes, target);
+                    }
+                    // Zero-Touch Broadcast Auto-Connect across active subnet
+                    foreach (var bcast in GetSubnetBroadcastEndpoints())
+                    {
+                        SendPacketTo(PacketType.Hello, 0, 0, helloBytes, bcast);
+                    }
                 }
-                else
+                else if (target != null)
                 {
                     var pingPayload = new byte[8];
                     BinaryPrimitives.WriteInt64BigEndian(pingPayload, _clock.ElapsedMilliseconds);
                     SendControl(PacketType.Ping, pingPayload);
                 }
             }
+            tick++;
 
             EmitStatus();
             try { await Task.Delay(250, token); } catch { break; }
@@ -692,8 +954,16 @@ public sealed class RideComEngine : IDisposable
     {
         IPEndPoint? target;
         lock (_peerLock) { target = _peerEndpoint; }
+        if (target != null)
+        {
+            SendPacketTo(type, flags, seq, payload, target);
+        }
+    }
+
+    private void SendPacketTo(PacketType type, byte flags, ushort seq, byte[] payload, IPEndPoint target)
+    {
         var udp = _udp;
-        if (target == null || udp == null) return;
+        if (udp == null) return;
 
         var packet = new byte[RideComProtocol.HeaderSize + payload.Length];
         packet[0] = RideComProtocol.Magic0;
@@ -711,13 +981,40 @@ public sealed class RideComEngine : IDisposable
         try { udp.Send(packet, packet.Length, target); } catch { }
     }
 
+    private static List<IPEndPoint> GetSubnetBroadcastEndpoints()
+    {
+        var list = new List<IPEndPoint>();
+        try
+        {
+            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                {
+                    if (ua.Address.AddressFamily == AddressFamily.InterNetwork)
+                    {
+                        var bytes = ua.Address.GetAddressBytes();
+                        var bcast = new IPAddress(new byte[] { bytes[0], bytes[1], bytes[2], 255 });
+                        list.Add(new IPEndPoint(bcast, RideComProtocol.DefaultPort));
+                    }
+                }
+            }
+        }
+        catch { }
+        return list;
+    }
+
     private void EmitStatus()
     {
         bool alive;
+        bool musicAlive;
         string peerIp;
+        long now = _clock.ElapsedMilliseconds;
         lock (_peerLock)
         {
-            alive = Active && _lastPeerRxMs > 0 && (_clock.ElapsedMilliseconds - _lastPeerRxMs) < 3500;
+            alive = Active && _lastPeerRxMs > 0 && (now - _lastPeerRxMs) < 3500;
+            musicAlive = alive && _lastMusicRxMs > 0 && (now - _lastMusicRxMs) < 750;
             peerIp = _peerEndpoint?.Address.ToString() ?? "";
         }
         StatusUpdated?.Invoke(new RideComStatus(
@@ -726,10 +1023,11 @@ public sealed class RideComEngine : IDisposable
             PeerName: _peerName,
             PeerIp: peerIp,
             RttMs: alive ? _rttMs : 0,
-            PacketLossPct: _jitterBuffer.PacketLossPercent(),
+            PacketLossPct: _voiceBuffer.PacketLossPercent(),
             InputLevelDb: _lastInputDb,
             VoxOpen: _lastVoxOpen,
-            BufferDepthMs: _jitterBuffer.CurrentDepthMs()
+            BufferDepthMs: _voiceBuffer.CurrentDepthMs(),
+            RemoteMusicActive: musicAlive
         ));
     }
 
