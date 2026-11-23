@@ -33,7 +33,8 @@ pc/publish/
 pc/เตรียมไฟล์ root/
 pc/root_files/
 
-# OS / Editor
+# OS / Editor / Local Agent Rules
+AGENTS.md
 .DS_Store
 Thumbs.db
 *.swp
