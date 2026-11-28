@@ -93,17 +93,6 @@ class SystemAudioSharer {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
 
-    // 16kHz mono output ring buffer: 6400 samples = 400ms capacity
-    private val ringLock = Any()
-    private val ring = ShortArray(6400)
-    private var readPos = 0
-    private var writePos = 0
-    private var available = 0
-    private var prebuffering = true
-    private var consecutiveUnderruns = 0
-    private var consecutiveSilentFrames = 0
-    private var lastSample: Short = 0
-
     // 48kHz anti-aliasing LPF + 16kHz 3-stage helmet clarity EQ (sub-cut + anti-mud + 3.8kHz presence)
     private val aaLpf = MusicBiquad().apply { setLowPass(48000.0, 7600.0, 0.70710678) }
     private val subHpf = MusicBiquad().apply { setHighPass(16000.0, 95.0, 0.70710678) }
@@ -117,12 +106,13 @@ class SystemAudioSharer {
 
     @Volatile var isSharing: Boolean = false
         private set
-    @Volatile var isReceivingAudio: Boolean = false
-        private set
+    val isReceivingAudio: Boolean
+        get() = isSharing && lastActiveSignalMs > 0L && (SystemClock.elapsedRealtime() - lastActiveSignalMs) < 1500L
     @Volatile var volume: Float = 1.0f
 
     private var smoothedRms: Float = 0.08f
     private var autoMakeupGain: Float = 1.0f
+    private var consecutiveSilentFrames: Int = 0
     @Volatile private var lastActiveSignalMs: Long = 0L
 
     private data class CaptureSpec(
@@ -131,9 +121,18 @@ class SystemAudioSharer {
         val channels: Int
     )
 
+    /**
+     * Captures internal playback audio on its native hardware media clock and pushes exact 20ms
+     * (320-sample) EQ + Auto-Leveled frames directly to [onMusicFrame] without BT HFP SCO clock drift.
+     */
     @RequiresApi(Build.VERSION_CODES.Q)
     @SuppressLint("MissingPermission")
-    fun start(projection: MediaProjection, onProjectionStopped: (() -> Unit)? = null): Boolean {
+    fun start(
+        projection: MediaProjection,
+        onMusicFrame: ((ShortArray) -> Unit)? = null,
+        onMusicStreamIdle: (() -> Unit)? = null,
+        onProjectionStopped: (() -> Unit)? = null
+    ): Boolean {
         stop()
 
         return try {
@@ -162,28 +161,19 @@ class SystemAudioSharer {
                 return false
             }
 
-            synchronized(ringLock) {
-                readPos = 0
-                writePos = 0
-                available = 0
-                prebuffering = true
-                consecutiveUnderruns = 0
-                consecutiveSilentFrames = 0
-                lastSample = 0
-                aaLpf.reset()
-                subHpf.reset()
-                deMudEq.reset()
-                presenceEq.reset()
-            }
+            aaLpf.reset()
+            subHpf.reset()
+            deMudEq.reset()
+            presenceEq.reset()
+            smoothedRms = 0.08f
+            autoMakeupGain = 1.0f
+            consecutiveSilentFrames = 0
+            lastActiveSignalMs = 0L
 
             mediaProjection = projection
             audioRecord = spec.record
             running.set(true)
             isSharing = true
-            isReceivingAudio = false
-            smoothedRms = 0.08f
-            autoMakeupGain = 1.0f
-            lastActiveSignalMs = 0L
 
             spec.record.startRecording()
 
@@ -193,6 +183,9 @@ class SystemAudioSharer {
                 val inFramesPer10Ms = (spec.sampleRate / 100) // e.g. 480 frames @ 48kHz, 160 @ 16kHz
                 val rawChunk = ShortArray(inFramesPer10Ms * spec.channels)
                 val downmixed = ShortArray(RideComProtocol.FRAME_SAMPLES / 2) // 160 samples (10ms @ 16kHz)
+                val frameAccum = ShortArray(RideComProtocol.FRAME_SAMPLES * 2)
+                var accumCount = 0
+                var streamActive = false
                 var consecutiveErrors = 0
 
                 while (running.get()) {
@@ -211,13 +204,38 @@ class SystemAudioSharer {
                             out16k = downmixed
                         )
                         if (outCount > 0) {
-                            writeRing(downmixed, outCount)
+                            if (accumCount + outCount > frameAccum.size) {
+                                accumCount = 0
+                            }
+                            System.arraycopy(downmixed, 0, frameAccum, accumCount, outCount)
+                            accumCount += outCount
+
+                            while (accumCount >= RideComProtocol.FRAME_SAMPLES && running.get()) {
+                                val frame = frameAccum.copyOfRange(0, RideComProtocol.FRAME_SAMPLES)
+                                val remaining = accumCount - RideComProtocol.FRAME_SAMPLES
+                                if (remaining > 0) {
+                                    System.arraycopy(frameAccum, RideComProtocol.FRAME_SAMPLES, frameAccum, 0, remaining)
+                                }
+                                accumCount = remaining
+
+                                val ready = processAndLevelFrame(frame)
+                                if (ready) {
+                                    streamActive = true
+                                    onMusicFrame?.invoke(frame)
+                                } else if (streamActive) {
+                                    streamActive = false
+                                    onMusicStreamIdle?.invoke()
+                                }
+                            }
                         }
                     } else {
                         consecutiveErrors++
                         if (consecutiveErrors > 40) break
                         try { Thread.sleep(10L) } catch (_: InterruptedException) { break }
                     }
+                }
+                if (streamActive) {
+                    onMusicStreamIdle?.invoke()
                 }
             }, "RideCom-SystemAudioCapture").apply { start() }
 
@@ -313,97 +331,25 @@ class SystemAudioSharer {
         return outIdx
     }
 
-    private fun writeRing(samples: ShortArray, count: Int) {
-        var peak = 0
-        for (i in 0 until count) {
-            val a = kotlin.math.abs(samples[i].toInt())
-            if (a > peak) peak = a
-        }
-        if (peak > 12) {
-            lastActiveSignalMs = SystemClock.elapsedRealtime()
-            isReceivingAudio = true
-        }
-
-        synchronized(ringLock) {
-            // If buffer drifts beyond 240ms (3840 samples), trim gently to 100ms (1600 samples)
-            if (available + count > 3840) {
-                val drop = (available + count) - 1600
-                val actualDrop = minOf(drop, available)
-                readPos = (readPos + actualDrop) % ring.size
-                available -= actualDrop
-            }
-            for (i in 0 until count) {
-                if (available < ring.size) {
-                    ring[writePos] = samples[i]
-                    writePos = (writePos + 1) % ring.size
-                    available++
-                }
-            }
-            // Prebuffer 80ms (4 frames = 1280 samples) for rock-solid jitter immunity
-            if (prebuffering && available >= RideComProtocol.FRAME_SAMPLES * 4) {
-                prebuffering = false
-                consecutiveUnderruns = 0
-            }
-        }
-    }
-
     /**
-     * Pulls the next continuous 20ms frame scaled by slow-RMS Auto-Leveler + user Mix boost.
+     * Applies slow-RMS Auto-Leveler + user Mix boost + soft-limiter to a 20ms music frame in-place.
      * TX stream is never pre-ducked here so receiver applies single-point ducking cleanly.
+     * Returns true while audio or brief holdover silence should be transmitted, false once stream is idle.
      */
-    fun nextFrame(nowMs: Long): ShortArray? {
-        if (!isSharing) return null
-
-        isReceivingAudio = (lastActiveSignalMs > 0L && (nowMs - lastActiveSignalMs) < 1500L)
-
-        val out = ShortArray(RideComProtocol.FRAME_SAMPLES)
-        synchronized(ringLock) {
-            if (prebuffering) {
-                return null
-            }
-            if (available >= RideComProtocol.FRAME_SAMPLES) {
-                consecutiveUnderruns = 0
-                for (i in 0 until RideComProtocol.FRAME_SAMPLES) {
-                    out[i] = ring[readPos]
-                    readPos = (readPos + 1) % ring.size
-                }
-                available -= RideComProtocol.FRAME_SAMPLES
-                lastSample = out[RideComProtocol.FRAME_SAMPLES - 1]
-            } else if (available > 0) {
-                consecutiveUnderruns = 0
-                val toRead = available
-                for (i in 0 until toRead) {
-                    out[i] = ring[readPos]
-                    readPos = (readPos + 1) % ring.size
-                }
-                available = 0
-                var hold = out[toRead - 1].toFloat()
-                for (i in toRead until RideComProtocol.FRAME_SAMPLES) {
-                    hold *= 0.85f
-                    out[i] = hold.toInt().toShort()
-                }
-                lastSample = out[RideComProtocol.FRAME_SAMPLES - 1]
-            } else {
-                consecutiveUnderruns++
-                if (consecutiveUnderruns >= 5) {
-                    prebuffering = true
-                    return null
-                }
-                var hold = lastSample.toFloat()
-                for (i in 0 until RideComProtocol.FRAME_SAMPLES) {
-                    hold *= 0.80f
-                    out[i] = hold.toInt().toShort()
-                }
-                lastSample = 0
-            }
-        }
-
+    private fun processAndLevelFrame(frame: ShortArray): Boolean {
+        var rawPeak = 0
         var sumSq = 0.0
-        for (i in out.indices) {
-            val s = out[i] / 32768.0
+        for (i in frame.indices) {
+            val absV = kotlin.math.abs(frame[i].toInt())
+            if (absV > rawPeak) rawPeak = absV
+            val s = frame[i] / 32768.0
             sumSq += s * s
         }
-        val frameRms = sqrt(sumSq / out.size).toFloat()
+        if (rawPeak > 12) {
+            lastActiveSignalMs = SystemClock.elapsedRealtime()
+        }
+
+        val frameRms = sqrt(sumSq / frame.size).toFloat()
         if (frameRms > 0.004f) {
             smoothedRms = 0.90f * smoothedRms + 0.10f * frameRms
             val desiredMakeup = (0.135f / smoothedRms.coerceAtLeast(0.015f)).coerceIn(0.85f, 4.0f)
@@ -414,26 +360,25 @@ class SystemAudioSharer {
         // Supports up to 200% (2.00f) boost + Auto-Leveler with smooth tanh comfort ceiling
         val gain = volume.coerceIn(0.05f, 2.00f) * autoMakeupGain
         var peakAbs = 0
-        for (i in out.indices) {
-            val v = softLimitPcm16((out[i] * gain).toInt())
-            out[i] = v
+        for (i in frame.indices) {
+            val v = softLimitPcm16((frame[i] * gain).toInt())
+            frame[i] = v
             val a = kotlin.math.abs(v.toInt())
             if (a > peakAbs) peakAbs = a
         }
 
         return if (peakAbs > 6) {
             consecutiveSilentFrames = 0
-            out
+            true
         } else {
             consecutiveSilentFrames++
-            if (consecutiveSilentFrames <= 25) out else null
+            consecutiveSilentFrames <= 25
         }
     }
 
     fun stop() {
         running.set(false)
         isSharing = false
-        isReceivingAudio = false
         try { audioRecord?.stop() } catch (_: Throwable) {}
         captureThread?.interrupt()
         captureThread?.join(250)
@@ -450,19 +395,11 @@ class SystemAudioSharer {
             }
             try { proj.stop() } catch (_: Throwable) {}
         }
-        synchronized(ringLock) {
-            readPos = 0
-            writePos = 0
-            available = 0
-            prebuffering = true
-            consecutiveUnderruns = 0
-            consecutiveSilentFrames = 0
-            lastSample = 0
-            aaLpf.reset()
-            subHpf.reset()
-            deMudEq.reset()
-            presenceEq.reset()
-        }
+        aaLpf.reset()
+        subHpf.reset()
+        deMudEq.reset()
+        presenceEq.reset()
+        consecutiveSilentFrames = 0
         smoothedRms = 0.08f
         autoMakeupGain = 1.0f
         lastActiveSignalMs = 0L

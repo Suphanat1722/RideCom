@@ -20,6 +20,7 @@ object RideComProtocol {
     const val FLAG_PTT_ACTIVE: Int = 1 shl 1
     const val FLAG_FEC_PRESENT: Int = 1 shl 2
     const val FLAG_TALKSPURT_END: Int = 1 shl 3
+    const val FLAG_MULTI_FRAME: Int = 1 shl 4
 
     /**
      * Packs [currentOpus] along with an optional [previousOpus] (seq - 1) for 100% single-packet-loss
@@ -52,6 +53,67 @@ object RideComProtocol {
             }
         }
         return payload to null
+    }
+
+    /**
+     * Packs up to 4 newest-first consecutive Opus frames ([seq, seq-1, seq-2, seq-3]) into a
+     * single UDP datagram so 25 pps transmission survives single- and double-packet 2.4GHz drops.
+     */
+    fun packMultiFrame(framesNewestFirst: List<ByteArray>): Pair<ByteArray, Boolean> {
+        val valid = ArrayList<ByteArray>(4)
+        var totalPayload = 1
+        for (frame in framesNewestFirst) {
+            if (frame.isEmpty()) continue
+            if (valid.size >= 4) break
+            val added = 2 + frame.size
+            if (totalPayload + added > 1200) break
+            valid.add(frame)
+            totalPayload += added
+        }
+        if (valid.isEmpty()) return ByteArray(0) to false
+        if (valid.size == 1) return valid[0] to false
+
+        val buf = ByteBuffer.allocate(totalPayload).order(ByteOrder.BIG_ENDIAN)
+        buf.put(valid.size.toByte())
+        for (frame in valid) {
+            buf.putShort((frame.size and 0xFFFF).toShort())
+            buf.put(frame)
+        }
+        return buf.array() to true
+    }
+
+    /**
+     * Unpacks newest-first frames [seq, seq-1, ...] from FLAG_MULTI_FRAME, FLAG_FEC_PRESENT, or raw payload.
+     */
+    fun unpackFrames(payload: ByteArray, flags: Int): List<ByteArray> {
+        if ((flags and FLAG_MULTI_FRAME) != 0 && payload.size >= 4) {
+            val count = payload[0].toInt() and 0xFF
+            if (count in 1..8) {
+                val out = ArrayList<ByteArray>(count)
+                var offset = 1
+                var ok = true
+                for (i in 0 until count) {
+                    if (offset + 2 > payload.size) {
+                        ok = false
+                        break
+                    }
+                    val len = ((payload[offset].toInt() and 0xFF) shl 8) or (payload[offset + 1].toInt() and 0xFF)
+                    offset += 2
+                    if (len < 1 || offset + len > payload.size) {
+                        ok = false
+                        break
+                    }
+                    out.add(payload.copyOfRange(offset, offset + len))
+                    offset += len
+                }
+                if (ok && out.isNotEmpty()) return out
+            }
+        }
+        if ((flags and FLAG_FEC_PRESENT) != 0) {
+            val (curr, prev) = unpackDualFrame(payload, flags)
+            return if (prev != null && prev.isNotEmpty()) listOf(curr, prev) else if (curr.isNotEmpty()) listOf(curr) else emptyList()
+        }
+        return if (payload.isNotEmpty()) listOf(payload) else emptyList()
     }
 }
 

@@ -47,9 +47,13 @@ private struct MusicBiquad {
 }
 
 /// Decodes local audio files (MP3, M4A, WAV, AAC) into 16kHz Mono Float32 20ms frames
-/// using native AVAudioFile + AVAudioConverter, with 3-stage helmet clarity EQ & slow-RMS Auto-Leveler.
+/// using native AVAudioFile + AVAudioConverter on a background decode queue, pushing into a 64-frame
+/// (1.28s) ring buffer so the CoreAudio render callback stays lock-light and disk-I/O-free.
 final class MusicSharer {
+    private static let ringCapacity = 64
+
     private let lock = NSLock()
+    private let decodeQueue = DispatchQueue(label: "com.ridecom.music.filedecode", qos: .userInitiated)
     private let canonicalFormat: AVAudioFormat
 
     private var audioFile: AVAudioFile?
@@ -61,6 +65,13 @@ final class MusicSharer {
     private var smoothedRms: Float = 0.08
     private var autoMakeupGain: Float = 1.0
     private var securityScopedUrl: URL?
+
+    private var frameRing: [([Float], Float)?] = Array(repeating: nil, count: ringCapacity)
+    private var ringRead: Int = 0
+    private var ringWrite: Int = 0
+    private var ringCount: Int = 0
+    private var refillScheduled: Bool = false
+    private var generation: UInt64 = 0
 
     private(set) var isLoaded: Bool = false
     private(set) var isPlaying: Bool = false
@@ -105,6 +116,16 @@ final class MusicSharer {
         presenceEq.reset()
         smoothedRms = 0.08
         autoMakeupGain = 1.0
+        frameRing = Array(repeating: nil, count: Self.ringCapacity)
+        ringRead = 0
+        ringWrite = 0
+        ringCount = 0
+        refillScheduled = false
+        generation &+= 1
+        let activeGen = generation
+        // Pre-decode 16 frames (320ms) synchronously on setup, then fill the rest asynchronously
+        decodeFramesUnlocked(upTo: 16)
+        scheduleRefillUnlocked(generation: activeGen)
         lock.unlock()
     }
 
@@ -113,14 +134,23 @@ final class MusicSharer {
         defer { lock.unlock() }
         guard isLoaded else { return false }
         isPlaying.toggle()
+        if isPlaying && ringCount < 40 {
+            scheduleRefillUnlocked(generation: generation)
+        }
         return isPlaying
     }
 
     func stop() {
         lock.lock()
+        generation &+= 1
         audioFile = nil
         converter = nil
         accumulator.removeAll(keepingCapacity: false)
+        frameRing = Array(repeating: nil, count: Self.ringCapacity)
+        ringRead = 0
+        ringWrite = 0
+        ringCount = 0
+        refillScheduled = false
         isLoaded = false
         isPlaying = false
         trackTitle = ""
@@ -136,13 +166,61 @@ final class MusicSharer {
         url?.stopAccessingSecurityScopedResource()
     }
 
-    /// Pulls the next 20ms music frame shaped with clarity EQ + slow-RMS Auto-Leveler.
-    /// Never pre-ducked so partner receives full music level while receiver/local playback duck cleanly.
+    /// Pops the next pre-decoded 20ms music frame shaped with clarity EQ + slow-RMS Auto-Leveler.
+    /// Disk I/O runs asynchronously on decodeQueue so CoreAudio playback stays dropout-free.
     func nextFrame() -> [Float]? {
         lock.lock()
-        defer { lock.unlock() }
+        guard isPlaying else {
+            lock.unlock()
+            return nil
+        }
+        if ringCount == 0 {
+            decodeFramesUnlocked(upTo: 4)
+        }
+        guard ringCount > 0, var popped = frameRing[ringRead] else {
+            lock.unlock()
+            return nil
+        }
+        frameRing[ringRead] = nil
+        ringRead = (ringRead + 1) % Self.ringCapacity
+        ringCount -= 1
+        if ringCount < 40 {
+            scheduleRefillUnlocked(generation: generation)
+        }
+        let userVolume = volume
+        lock.unlock()
 
-        guard isPlaying, let file = audioFile, let conv = converter else { return nil }
+        let gain = min(max(userVolume, 0.05), 2.00) * popped.1
+        for i in 0..<popped.0.count {
+            popped.0[i] = Self.softLimitMusic(popped.0[i] * gain)
+        }
+        return popped.0
+    }
+
+    private func scheduleRefillUnlocked(generation activeGen: UInt64) {
+        guard !refillScheduled, isLoaded, ringCount < Self.ringCapacity else { return }
+        refillScheduled = true
+        decodeQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            self.refillScheduled = false
+            guard self.generation == activeGen, self.isLoaded else { return }
+            self.decodeFramesUnlocked(upTo: Self.ringCapacity)
+        }
+    }
+
+    private func decodeFramesUnlocked(upTo targetCount: Int) {
+        while ringCount < targetCount {
+            guard let item = decodeOneFrameUnlocked() else { break }
+            frameRing[ringWrite] = item
+            ringWrite = (ringWrite + 1) % Self.ringCapacity
+            ringCount += 1
+        }
+    }
+
+    private func decodeOneFrameUnlocked() -> ([Float], Float)? {
+        guard let file = audioFile, let conv = converter else { return nil }
 
         let frameLen = RideComProtocol.frameSamples
         var safety = 0
@@ -204,11 +282,7 @@ final class MusicSharer {
             autoMakeupGain += (desiredMakeup - autoMakeupGain) * alpha
         }
 
-        let gain = min(max(volume, 0.05), 2.00) * autoMakeupGain
-        for i in 0..<frameLen {
-            eqOut[i] = Self.softLimitMusic(eqOut[i] * gain)
-        }
-        return eqOut
+        return (eqOut, autoMakeupGain)
     }
 
     @inline(__always)

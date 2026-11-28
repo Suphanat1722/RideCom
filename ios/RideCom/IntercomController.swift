@@ -80,7 +80,7 @@ final class IntercomController: ObservableObject {
 
     private let audioEngine = AudioEngine()
     private let voiceJitterBuffer = JitterBuffer()
-    private let musicJitterBuffer = JitterBuffer()
+    private let musicJitterBuffer = JitterBuffer(preset: .stable, isMusicStream: true)
     private let voxGate = VoxGate()
     private let windDsp = WindDsp(initialMode: .cruise)
     private let cueMixer = AudioCueMixer()
@@ -164,14 +164,13 @@ final class IntercomController: ObservableObject {
     }
 
     private nonisolated func pushUnpacked(packet: RideComPacket, to targetBuffer: JitterBuffer) {
-        let (primary, redundantPrev) = RideComProtocol.unpackDualFrame(payload: packet.payload, flags: packet.flags)
-        if let prev = redundantPrev, !prev.isEmpty {
-            let prevSeq = packet.sequence &- 1
-            let prevFlags = packet.flags & ~RideComProtocol.flagTalkspurtEnd
-            targetBuffer.push(seq: prevSeq, payload: prev, flags: prevFlags)
-        }
-        if !primary.isEmpty {
-            targetBuffer.push(seq: packet.sequence, payload: primary, flags: packet.flags)
+        let frames = RideComProtocol.unpackFrames(payload: packet.payload, flags: packet.flags)
+        for i in stride(from: frames.count - 1, through: 0, by: -1) {
+            let frame = frames[i]
+            if frame.isEmpty { continue }
+            let frameSeq = packet.sequence &- UInt16(truncatingIfNeeded: i)
+            let frameFlags = i > 0 ? (packet.flags & ~RideComProtocol.flagTalkspurtEnd) : packet.flags
+            targetBuffer.push(seq: frameSeq, payload: frame, flags: frameFlags)
         }
     }
 
@@ -608,11 +607,17 @@ final class IntercomController: ObservableObject {
                     stateLock.unlock()
                 }
             case .missing:
-                if consecutiveMusicPlc < 3 {
+                if consecutiveMusicPlc < 6 {
                     consecutiveMusicPlc += 1
                     if mCodec.decodePlc(into: &remoteMusicSamples) {
-                        if consecutiveMusicPlc >= 2 {
-                            AudioCueMixer.applyFade(&remoteMusicSamples, fadeIn: false)
+                        if consecutiveMusicPlc >= 4 {
+                            let taper: Float = consecutiveMusicPlc == 4 ? 0.78 : (consecutiveMusicPlc == 5 ? 0.52 : 0.26)
+                            for i in 0..<RideComProtocol.frameSamples {
+                                remoteMusicSamples[i] *= taper
+                            }
+                            if consecutiveMusicPlc >= 6 {
+                                AudioCueMixer.applyFade(&remoteMusicSamples, fadeIn: false)
+                            }
                         }
                         hasRemoteMusic = true
                     }
@@ -661,7 +666,7 @@ final class IntercomController: ObservableObject {
             let udp = udpManager
             musicTxQueue.async {
                 if let opus = mCodec?.encode(samples: localMusic) {
-                    udp?.sendMusic(opusPayload: opus, flags: 0, coalesceDuringVoice: voiceCoalesce)
+                    udp?.sendMusic(opusPayload: opus, flags: 0, coalesce: true)
                 }
             }
         } else if prevTxMusic {
@@ -673,7 +678,7 @@ final class IntercomController: ObservableObject {
             let udp = udpManager
             musicTxQueue.async {
                 if let opus = mCodec?.encodeSilence() {
-                    udp?.sendMusic(opusPayload: opus, flags: RideComProtocol.flagTalkspurtEnd, coalesceDuringVoice: false)
+                    udp?.sendMusic(opusPayload: opus, flags: RideComProtocol.flagTalkspurtEnd, coalesce: false)
                 }
             }
         }

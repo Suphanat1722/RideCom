@@ -83,7 +83,7 @@ class IntercomService : Service() {
     private lateinit var prefs: RideComPrefs
     private lateinit var systemAudioSharer: SystemAudioSharer
 
-    private class MusicTxTask(val pcm: ShortArray?, val coalesceDuringVoice: Boolean)
+    private class MusicTxTask(val pcm: ShortArray?)
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -92,7 +92,7 @@ class IntercomService : Service() {
     @Volatile
     private var activeWifiNetwork: Network? = null
 
-    private val musicTxQueue = ArrayBlockingQueue<MusicTxTask>(4)
+    private val musicTxQueue = ArrayBlockingQueue<MusicTxTask>(16)
     private var musicTxThread: Thread? = null
     @Volatile
     private var musicTxRunning = false
@@ -103,7 +103,7 @@ class IntercomService : Service() {
     private var musicCodec: OpusCodec? = null
     private var windDsp: WindDsp? = null
     private val voiceJitterBuffer = JitterBuffer(JitterPreset.AUTO)
-    private val musicJitterBuffer = JitterBuffer(JitterPreset.STABLE)
+    private val musicJitterBuffer = JitterBuffer(JitterPreset.STABLE, isMusicStream = true)
     private val voxGate = VoxGate()
     private val cueMixer = AudioCueMixer()
 
@@ -113,7 +113,6 @@ class IntercomService : Service() {
     private var voicePreRollCount = 0
     private var voicePreRollWrite = 0
     private var wasTransmittingVoice = false
-    private var wasTransmittingMusic = false
     private var consecutiveVoicePlc = 0
     private var consecutiveMusicPlc = 0
     private var wasPlayingRemoteVoice = false
@@ -193,14 +192,21 @@ class IntercomService : Service() {
     }
 
     private fun pushUnpackedToBuffer(packet: RideComPacket, targetBuffer: JitterBuffer) {
-        val (primary, redundantPrev) = RideComProtocol.unpackDualFrame(packet.payload, packet.flags)
-        if (redundantPrev != null && redundantPrev.isNotEmpty()) {
-            val prevSeq = (packet.sequence - 1) and 0xFFFF
-            val prevFlags = packet.flags and RideComProtocol.FLAG_TALKSPURT_END.inv()
-            targetBuffer.push(prevSeq, redundantPrev, prevFlags)
+        val frames = RideComProtocol.unpackFrames(packet.payload, packet.flags)
+        for (i in frames.size - 1 downTo 0) {
+            val frame = frames[i]
+            if (frame.isEmpty()) continue
+            val frameSeq = (packet.sequence - i) and 0xFFFF
+            val frameFlags = if (i > 0) (packet.flags and RideComProtocol.FLAG_TALKSPURT_END.inv()) else packet.flags
+            targetBuffer.push(frameSeq, frame, frameFlags)
         }
-        if (primary.isNotEmpty()) {
-            targetBuffer.push(packet.sequence, primary, packet.flags)
+    }
+
+    private fun enqueueMusicTx(task: MusicTxTask) {
+        if (!musicTxRunning) return
+        if (!musicTxQueue.offer(task)) {
+            musicTxQueue.poll()
+            musicTxQueue.offer(task)
         }
     }
 
@@ -255,7 +261,6 @@ class IntercomService : Service() {
             voicePreRollCount = 0
             voicePreRollWrite = 0
             wasTransmittingVoice = false
-            wasTransmittingMusic = false
             consecutiveVoicePlc = 0
             consecutiveMusicPlc = 0
             wasPlayingRemoteVoice = false
@@ -280,22 +285,37 @@ class IntercomService : Service() {
             musicTxRunning = true
             musicTxThread = Thread({
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
+                var txMusicActive = false
+                var lastMusicFrameMs = 0L
                 while (musicTxRunning) {
                     val task = try {
-                        musicTxQueue.poll(100, TimeUnit.MILLISECONDS)
+                        musicTxQueue.poll(80, TimeUnit.MILLISECONDS)
                     } catch (_: InterruptedException) {
                         break
-                    } ?: continue
+                    }
+                    if (task == null) {
+                        if (txMusicActive && (SystemClock.elapsedRealtime() - lastMusicFrameMs) >= 450L) {
+                            txMusicActive = false
+                            val encodedEnd = mCodec.encode(silenceFrame)
+                            if (encodedEnd.isNotEmpty()) {
+                                client.sendMusic(encodedEnd, RideComProtocol.FLAG_TALKSPURT_END, coalesce = false)
+                            }
+                        }
+                        continue
+                    }
                     val pcm = task.pcm
                     if (pcm != null) {
+                        txMusicActive = true
+                        lastMusicFrameMs = SystemClock.elapsedRealtime()
                         val encodedMusic = mCodec.encode(pcm)
                         if (encodedMusic.isNotEmpty()) {
-                            client.sendMusic(encodedMusic, 0, coalesceDuringVoice = task.coalesceDuringVoice)
+                            client.sendMusic(encodedMusic, 0, coalesce = true)
                         }
-                    } else {
+                    } else if (txMusicActive) {
+                        txMusicActive = false
                         val encodedEnd = mCodec.encode(silenceFrame)
                         if (encodedEnd.isNotEmpty()) {
-                            client.sendMusic(encodedEnd, RideComProtocol.FLAG_TALKSPURT_END, coalesceDuringVoice = false)
+                            client.sendMusic(encodedEnd, RideComProtocol.FLAG_TALKSPURT_END, coalesce = false)
                         }
                     }
                 }
@@ -434,25 +454,6 @@ class IntercomService : Service() {
                         if (voicePreRollCount < 3) voicePreRollCount++
                     }
 
-                    // 4. Queue Music Stream (PacketType.MUSIC) onto dedicated off-voice TX thread
-                    // Never block voice txWorkerThread with music Opus encoding, and never double-duck TX.
-                    val sysAudioFrame = systemAudioSharer.nextFrame(nowMs = nowMs)
-                    if (sysAudioFrame != null) {
-                        wasTransmittingMusic = true
-                        val task = MusicTxTask(sysAudioFrame, shouldTxVoice)
-                        if (!musicTxQueue.offer(task)) {
-                            musicTxQueue.poll()
-                            musicTxQueue.offer(task)
-                        }
-                    } else if (wasTransmittingMusic) {
-                        wasTransmittingMusic = false
-                        val task = MusicTxTask(null, false)
-                        if (!musicTxQueue.offer(task)) {
-                            musicTxQueue.poll()
-                            musicTxQueue.offer(task)
-                        }
-                    }
-
                     if (nowMs - perfLastLogMs >= 2000L) {
                         perfLastLogMs = nowMs
                         val encAvg = if (perfEncCount > 0) perfEncTotalUs / perfEncCount / 1000.0 else 0.0
@@ -581,15 +582,31 @@ class IntercomService : Service() {
                                 if (mCodec.decodeFec(mRes.nextPayload, musicDecodeBuf) > 0) {
                                     hasRemoteMusic = true
                                     lastRemoteMusicMs = SystemClock.elapsedRealtime()
+                                    if (!wasPlayingRemoteMusic) {
+                                        AudioCueMixer.applyFade(musicDecodeBuf, fadeIn = true)
+                                    }
                                 }
                             } catch (_: Throwable) {}
                         }
                         is PopResult.Missing -> {
-                            if (consecutiveMusicPlc < 3) {
+                            if (consecutiveMusicPlc < 6) {
                                 consecutiveMusicPlc++
                                 try {
                                     if (mCodec.decodePlc(musicDecodeBuf) > 0) {
                                         hasRemoteMusic = true
+                                        if (consecutiveMusicPlc >= 4) {
+                                            val taper = when (consecutiveMusicPlc) {
+                                                4 -> 0.78f
+                                                5 -> 0.52f
+                                                else -> 0.26f
+                                            }
+                                            for (i in musicDecodeBuf.indices) {
+                                                musicDecodeBuf[i] = (musicDecodeBuf[i] * taper).toInt().toShort()
+                                            }
+                                            if (consecutiveMusicPlc >= 6) {
+                                                AudioCueMixer.applyFade(musicDecodeBuf, fadeIn = false)
+                                            }
+                                        }
                                     }
                                 } catch (_: Throwable) {}
                             }
@@ -668,7 +685,6 @@ class IntercomService : Service() {
         voiceJitterBuffer.reset()
         musicJitterBuffer.reset()
         wasTransmittingVoice = false
-        wasTransmittingMusic = false
         lastNotifLabel = ""
         releaseLocks()
         _state.update {
@@ -771,9 +787,12 @@ class IntercomService : Service() {
                 return false
             }
             systemAudioSharer.volume = _state.value.musicVolume
-            val ok = systemAudioSharer.start(projection) {
-                stopAppAudioShare()
-            }
+            val ok = systemAudioSharer.start(
+                projection = projection,
+                onMusicFrame = { frame -> enqueueMusicTx(MusicTxTask(frame)) },
+                onMusicStreamIdle = { enqueueMusicTx(MusicTxTask(null)) },
+                onProjectionStopped = { stopAppAudioShare() }
+            )
             if (!ok) {
                 stopAppAudioShare()
                 return false
@@ -788,6 +807,7 @@ class IntercomService : Service() {
 
     fun stopAppAudioShare() {
         systemAudioSharer.stop()
+        enqueueMusicTx(MusicTxTask(null))
         _state.update { it.copy(appAudioSharing = false, appAudioActiveSignal = false) }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && _state.value.active) {
             try {

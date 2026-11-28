@@ -326,4 +326,91 @@ class RideComProtocolTest {
         val negLimited = SystemAudioSharer.softLimitPcm16(-60000).toInt()
         assertTrue("Expected floor >= -22200 but got $negLimited", negLimited in -22200..-21000)
     }
+
+    @Test
+    fun multiFrameMusicCoalescingRecoversDropped40msPacketInRealTime() {
+        val jb = JitterBuffer(JitterPreset.STABLE, isMusicStream = true)
+        val totalFrames = 24
+        val allFrames = (0 until totalFrames).map { byteArrayOf((it + 1).toByte(), 0x55) }
+        val history = ArrayDeque<ByteArray>(4)
+        val decodedOrder = ArrayList<ByteArray>()
+
+        // Simulate 25 pps transmission (1 UDP packet every 2 frames = 40ms) while RX pops every 20ms
+        for (seq in 0 until totalFrames) {
+            if (history.size >= 4) history.removeLast()
+            history.addFirst(allFrames[seq])
+
+            if (seq % 2 == 1) {
+                val (wire, isMulti) = RideComProtocol.packMultiFrame(history.toList())
+                assertTrue(isMulti)
+                val flags = RideComProtocol.FLAG_MULTI_FRAME
+
+                // Drop an entire 40ms UDP packet at seq == 15 cleanly; seq == 17 carries [17, 16, 15, 14]!
+                if (seq != 15) {
+                    val unpacked = RideComProtocol.unpackFrames(wire, flags)
+                    assertEquals(minOf(4, seq + 1), unpacked.size)
+                    for (i in unpacked.size - 1 downTo 0) {
+                        val fSeq = (seq - i) and 0xFFFF
+                        val fFlags = if (i > 0) (flags and RideComProtocol.FLAG_TALKSPURT_END.inv()) else flags
+                        jb.push(fSeq, unpacked[i], fFlags)
+                    }
+                }
+            }
+
+            // Receiver 20ms playback clock tick: must NOT prematurely rearm before 12 frames (0..11) finish buffering!
+            val pop = jb.pop()
+            if (seq < 11) {
+                assertEquals("Should still be buffering at frame $seq", PopResult.Buffering, pop)
+            } else if (pop is PopResult.Frame) {
+                decodedOrder.add(pop.payload)
+            } else {
+                throw AssertionError("Expected Frame at seq=$seq once 12 frames arrived, got $pop")
+            }
+        }
+
+        // Drain the remaining frames buffered in the 240ms music jitter buffer
+        while (decodedOrder.size < totalFrames) {
+            when (val res = jb.pop()) {
+                is PopResult.Frame -> decodedOrder.add(res.payload)
+                is PopResult.Buffering -> break
+                else -> throw AssertionError("Unexpected $res after coalesced packet recovery")
+            }
+        }
+
+        assertEquals(totalFrames, decodedOrder.size)
+        for (i in 0 until totalFrames) {
+            assertArrayEquals("Mismatch at frame $i", allFrames[i], decodedOrder[i])
+        }
+        assertEquals(0L, jb.totalLost)
+    }
+
+    @Test
+    fun musicJitterBufferAbsorbs200msWifiStallAndBurstWithoutDropout() {
+        val jb = JitterBuffer(JitterPreset.STABLE, isMusicStream = true)
+        val prebufferCount = 12
+        for (s in 0 until prebufferCount) {
+            jb.push(s, byteArrayOf((s and 0xFF).toByte()), 0)
+        }
+
+        // Simulate 200ms Wi-Fi/BT 2.4GHz coexistence stall: 10 consecutive 20ms pops with zero arrivals
+        val played = ArrayList<Int>()
+        for (tick in 0 until 10) {
+            val res = jb.pop()
+            assertTrue("Expected smooth Frame during 200ms Wi-Fi stall at tick $tick, got $res", res is PopResult.Frame)
+            played.add((res as PopResult.Frame).payload[0].toInt() and 0xFF)
+        }
+
+        // Bursty Wi-Fi catch-up delivers frames 12..21 all at once
+        for (s in prebufferCount until 22) {
+            jb.push(s, byteArrayOf((s and 0xFF).toByte()), 0)
+        }
+        for (tick in 10 until 22) {
+            val res = jb.pop()
+            assertTrue("Expected Frame at $tick after burst arrival, got $res", res is PopResult.Frame)
+            played.add((res as PopResult.Frame).payload[0].toInt() and 0xFF)
+        }
+
+        assertEquals((0 until 22).toList(), played)
+        assertEquals(0L, jb.totalLost)
+    }
 }

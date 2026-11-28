@@ -28,6 +28,7 @@ public static class RideComProtocol
     public const byte FlagPttActive = 1 << 1;
     public const byte FlagFecPresent = 1 << 2;
     public const byte FlagTalkspurtEnd = 1 << 3;
+    public const byte FlagMultiFrame = 1 << 4;
 
     public static (byte[] WirePayload, bool HasRedundant) PackDualFrame(byte[] currentOpus, byte[]? prevOpus)
     {
@@ -63,6 +64,51 @@ public static class RideComProtocol
         }
         return (payload, null);
     }
+
+    public static List<byte[]> UnpackFrames(byte[] payload, byte flags)
+    {
+        if ((flags & FlagMultiFrame) != 0 && payload.Length >= 4)
+        {
+            int count = payload[0];
+            if (count >= 1 && count <= 8)
+            {
+                var outFrames = new List<byte[]>(count);
+                int offset = 1;
+                bool ok = true;
+                for (int i = 0; i < count; i++)
+                {
+                    if (offset + 2 > payload.Length)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    int len = BinaryPrimitives.ReadUInt16BigEndian(payload.AsSpan(offset, 2));
+                    offset += 2;
+                    if (len < 1 || offset + len > payload.Length)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    var slice = new byte[len];
+                    Buffer.BlockCopy(payload, offset, slice, 0, len);
+                    outFrames.Add(slice);
+                    offset += len;
+                }
+                if (ok && outFrames.Count > 0) return outFrames;
+            }
+        }
+
+        if ((flags & FlagFecPresent) != 0)
+        {
+            var (curr, prev) = UnpackDualFrame(payload, flags);
+            var list = new List<byte[]>(2);
+            if (curr.Length > 0) list.Add(curr);
+            if (prev != null && prev.Length > 0) list.Add(prev);
+            return list;
+        }
+
+        return payload.Length > 0 ? new List<byte[]>(1) { payload } : new List<byte[]>(0);
+    }
 }
 
 public enum PacketType : byte
@@ -96,10 +142,12 @@ public sealed record RideComStatus(
 internal sealed class PcJitterBuffer
 {
     private const int Capacity = 64;
+    private const int MusicTargetFrames = 12;
     private readonly (int Seq, byte[] Payload, byte Flags)?[] _slots = new (int, byte[], byte)?[Capacity];
     private readonly object _lock = new();
+    private readonly bool _isMusicStream;
 
-    private int _targetFrames = 3;
+    private int _targetFrames;
     private bool _initialized;
     private bool _buffering = true;
     private int _nextReadSeq;
@@ -111,10 +159,21 @@ internal sealed class PcJitterBuffer
     public long TotalExpected { get; private set; }
     public long TotalLost { get; private set; }
 
+    public PcJitterBuffer(bool isMusicStream = false)
+    {
+        _isMusicStream = isMusicStream;
+        _targetFrames = isMusicStream ? MusicTargetFrames : 3;
+    }
+
     public void SetTargetFrames(int frames)
     {
         lock (_lock)
         {
+            if (_isMusicStream)
+            {
+                _targetFrames = MusicTargetFrames;
+                return;
+            }
             _targetFrames = Math.Clamp(frames, 1, 8);
         }
     }
@@ -170,7 +229,8 @@ internal sealed class PcJitterBuffer
                     return;
                 }
                 int diff = SeqDiff(normSeq, _nextReadSeq);
-                if (diff < -40 || diff > 40)
+                int resyncLimit = _isMusicStream ? 52 : 40;
+                if (diff < -resyncLimit || diff > resyncLimit)
                 {
                     Array.Clear(_slots);
                     _nextReadSeq = normSeq;
@@ -221,7 +281,8 @@ internal sealed class PcJitterBuffer
                 else
                 {
                     _bufferingWaitPops++;
-                    if (_bufferingWaitPops >= 10)
+                    int maxWaitPops = _isMusicStream ? 36 : 10;
+                    if (_bufferingWaitPops >= maxWaitPops)
                     {
                         RearmUnlocked();
                     }
@@ -229,7 +290,8 @@ internal sealed class PcJitterBuffer
                 }
             }
 
-            if (depth > _targetFrames + 6)
+            int maxDepth = _isMusicStream ? 28 : (_targetFrames + 6);
+            if (depth > maxDepth)
             {
                 _slots[_nextReadSeq % Capacity] = null;
                 _nextReadSeq = (_nextReadSeq + 1) & 0xFFFF;
@@ -260,7 +322,8 @@ internal sealed class PcJitterBuffer
             _consecutiveMissing++;
             if (!newerQueued)
             {
-                if (_consecutiveMissing >= 6)
+                int rearmLimit = _isMusicStream ? 25 : 6;
+                if (_consecutiveMissing >= rearmLimit)
                 {
                     RearmUnlocked();
                     return -1;
@@ -395,9 +458,9 @@ internal sealed class JitterWaveProvider : IWaveProvider
 
     private void FillNextFrame()
     {
-        bool hasVoice = DecodeStream(_voiceBuffer, _voiceDecoder, _voiceScratch, ref _consecutiveVoicePlc, ref _wasPlayingVoice);
+        bool hasVoice = DecodeStream(_voiceBuffer, _voiceDecoder, _voiceScratch, ref _consecutiveVoicePlc, ref _wasPlayingVoice, maxPlcFrames: 3);
         bool dummyWasMusic = true;
-        bool hasMusic = DecodeStream(_musicBuffer, _musicDecoder, _musicScratch, ref _consecutiveMusicPlc, ref dummyWasMusic);
+        bool hasMusic = DecodeStream(_musicBuffer, _musicDecoder, _musicScratch, ref _consecutiveMusicPlc, ref dummyWasMusic, maxPlcFrames: 6);
 
         if (!hasVoice)
         {
@@ -454,7 +517,7 @@ internal sealed class JitterWaveProvider : IWaveProvider
         }
     }
 
-    private bool DecodeStream(PcJitterBuffer jb, OpusDecoder dec, short[] outPcm, ref int consecutivePlc, ref bool wasPlaying)
+    private bool DecodeStream(PcJitterBuffer jb, OpusDecoder dec, short[] outPcm, ref int consecutivePlc, ref bool wasPlaying, int maxPlcFrames)
     {
         int status = jb.Pop(out var opus);
         bool hasAudio = false;
@@ -487,7 +550,7 @@ internal sealed class JitterWaveProvider : IWaveProvider
                 if (!wasPlaying) ApplyFade(outPcm, fadeIn: true);
             }
         }
-        else if (status == 0 && consecutivePlc < 3)
+        else if (status == 0 && consecutivePlc < maxPlcFrames)
         {
             consecutivePlc++;
             int decoded;
@@ -498,7 +561,24 @@ internal sealed class JitterWaveProvider : IWaveProvider
             if (decoded > 0)
             {
                 hasAudio = true;
-                if (consecutivePlc >= 2) ApplyFade(outPcm, fadeIn: false);
+                if (maxPlcFrames > 3 && consecutivePlc >= 4)
+                {
+                    float taper = consecutivePlc switch
+                    {
+                        4 => 0.78f,
+                        5 => 0.52f,
+                        _ => 0.26f
+                    };
+                    for (int i = 0; i < outPcm.Length; i++)
+                    {
+                        outPcm[i] = (short)(outPcm[i] * taper);
+                    }
+                    if (consecutivePlc >= maxPlcFrames) ApplyFade(outPcm, fadeIn: false);
+                }
+                else if (maxPlcFrames <= 3 && consecutivePlc >= 2)
+                {
+                    ApplyFade(outPcm, fadeIn: false);
+                }
             }
         }
 
@@ -530,7 +610,7 @@ public sealed class RideComEngine : IDisposable
     private readonly OpusDecoder _voiceDecoder;
     private readonly OpusDecoder _musicDecoder;
     private readonly PcJitterBuffer _voiceBuffer = new();
-    private readonly PcJitterBuffer _musicBuffer = new();
+    private readonly PcJitterBuffer _musicBuffer = new(isMusicStream: true);
     private JitterWaveProvider? _waveProvider;
 
     private UdpClient? _udp;
@@ -583,7 +663,6 @@ public sealed class RideComEngine : IDisposable
 
         _voiceDecoder = OpusDecoder.Create(RideComProtocol.SampleRate, RideComProtocol.Channels);
         _musicDecoder = OpusDecoder.Create(RideComProtocol.SampleRate, RideComProtocol.Channels);
-        _musicBuffer.SetTargetFrames(4); // 80ms smooth buffer for incoming music
 
         const double q = 0.7071067811865476;
         double w0Hp = 2.0 * Math.PI * 200.0 / RideComProtocol.SampleRate;
@@ -625,7 +704,6 @@ public sealed class RideComEngine : IDisposable
         _voiceBuffer.Reset();
         _voiceBuffer.SetTargetFrames(bufferFrames);
         _musicBuffer.Reset();
-        _musicBuffer.SetTargetFrames(4);
         _lastPeerRxMs = 0;
         _lastMusicRxMs = 0;
         _rttMs = 0;
@@ -953,16 +1031,14 @@ public sealed class RideComEngine : IDisposable
 
     private static void PushUnpacked(PcJitterBuffer jb, ushort seq, byte flags, byte[] rawPayload)
     {
-        var (primary, prev) = RideComProtocol.UnpackDualFrame(rawPayload, flags);
-        if (prev != null && prev.Length > 0)
+        var frames = RideComProtocol.UnpackFrames(rawPayload, flags);
+        for (int i = frames.Count - 1; i >= 0; i--)
         {
-            ushort prevSeq = (ushort)((seq - 1) & 0xFFFF);
-            byte prevFlags = (byte)(flags & ~RideComProtocol.FlagTalkspurtEnd);
-            jb.Push(prevSeq, prev, prevFlags);
-        }
-        if (primary.Length > 0)
-        {
-            jb.Push(seq, primary, flags);
+            byte[] frame = frames[i];
+            if (frame.Length == 0) continue;
+            ushort frameSeq = (ushort)((seq - i) & 0xFFFF);
+            byte frameFlags = i > 0 ? (byte)(flags & ~RideComProtocol.FlagTalkspurtEnd) : flags;
+            jb.Push(frameSeq, frame, frameFlags);
         }
     }
 

@@ -113,9 +113,7 @@ class UdpIntercomClient(
     @Volatile
     private var prevVoiceOpus: ByteArray? = null
 
-    @Volatile
-    private var prevMusicOpus: ByteArray? = null
-
+    private val recentMusicFrames = ArrayDeque<ByteArray>(4)
     private var pendingCoalescedMusic: ByteArray? = null
     private val musicTxLock = Any()
 
@@ -192,11 +190,13 @@ class UdpIntercomClient(
         socket = createAndBindSocket()
         peerPort = targetPort
         prevVoiceOpus = null
-        prevMusicOpus = null
         consecutiveSendErrors.set(0)
         lastMediaTxMs = 0L
         lastObservedLocalIp = PeerDiscovery.getLocalWifiIp()
-        synchronized(musicTxLock) { pendingCoalescedMusic = null }
+        synchronized(musicTxLock) {
+            pendingCoalescedMusic = null
+            recentMusicFrames.clear()
+        }
         realGatewayIp = gatewayHintIp?.trim()?.takeIf { it.isNotEmpty() }
         val normalizedTarget = targetHost?.trim()?.takeIf { it.isNotEmpty() }
         sessionFilter = PeerSessionFilter(
@@ -371,7 +371,7 @@ class UdpIntercomClient(
         }
     }
 
-    fun sendMusic(opusPayload: ByteArray, flags: Int, coalesceDuringVoice: Boolean = false) {
+    fun sendMusic(opusPayload: ByteArray, flags: Int, coalesce: Boolean = true) {
         val target = peerAddress ?: return
         val sock = socket ?: return
         val isEnd = (flags and RideComProtocol.FLAG_TALKSPURT_END) != 0
@@ -381,22 +381,27 @@ class UdpIntercomClient(
         val finalFlags: Int
 
         synchronized(musicTxLock) {
-            val pending = pendingCoalescedMusic
-            if (coalesceDuringVoice && !isEnd && pending == null) {
-                // Hold odd frame for 20ms so two consecutive music frames travel in 1 UDP packet (25 pps),
-                // halving 2.4 GHz Wi-Fi / BT HFP airtime contention while speaking.
+            if (recentMusicFrames.size >= 4) {
+                recentMusicFrames.removeLast()
+            }
+            recentMusicFrames.addFirst(opusPayload)
+
+            if (coalesce && !isEnd && pendingCoalescedMusic == null) {
+                // Hold odd frame for 20ms so two new music frames (plus 2 redundant history frames)
+                // travel in 1 UDP packet at 25 pps, halving 2.4 GHz Wi-Fi / BT HFP contention.
                 txMusicSeq.getAndIncrement()
                 pendingCoalescedMusic = opusPayload
                 return
             }
 
             seq = txMusicSeq.getAndIncrement() and 0xFFFF
-            val prevForPack = pending ?: prevMusicOpus
             pendingCoalescedMusic = null
-            val (packed, hasRedundant) = RideComProtocol.packDualFrame(opusPayload, prevForPack)
-            prevMusicOpus = if (isEnd) null else opusPayload
+            val (packed, isMulti) = RideComProtocol.packMultiFrame(recentMusicFrames.toList())
+            if (isEnd) {
+                recentMusicFrames.clear()
+            }
             wirePayload = packed
-            finalFlags = if (hasRedundant) (flags or RideComProtocol.FLAG_FEC_PRESENT) else flags
+            finalFlags = if (isMulti) (flags or RideComProtocol.FLAG_MULTI_FRAME) else flags
         }
 
         val now = SystemClock.elapsedRealtime()
@@ -497,8 +502,10 @@ class UdpIntercomClient(
         val targetPort = peerPort
         socket = null
         prevVoiceOpus = null
-        prevMusicOpus = null
-        synchronized(musicTxLock) { pendingCoalescedMusic = null }
+        synchronized(musicTxLock) {
+            pendingCoalescedMusic = null
+            recentMusicFrames.clear()
+        }
         sessionFilter.reset()
         keepAliveThread?.interrupt()
 

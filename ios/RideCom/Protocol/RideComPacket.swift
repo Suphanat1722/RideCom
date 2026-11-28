@@ -17,6 +17,7 @@ enum RideComProtocol {
     static let flagPttActive: UInt8 = 1 << 1
     static let flagFecPresent: UInt8 = 1 << 2
     static let flagTalkspurtEnd: UInt8 = 1 << 3
+    static let flagMultiFrame: UInt8 = 1 << 4
 
     static func packDualFrame(current: Data, previous: Data?) -> (Data, Bool) {
         guard let prev = previous, !prev.isEmpty, current.count + prev.count + 2 <= 1200 else {
@@ -44,6 +45,71 @@ enum RideComProtocol {
             }
         }
         return (payload, nil)
+    }
+
+    static func packMultiFrame(_ framesNewestFirst: [Data]) -> (Data, Bool) {
+        var valid: [Data] = []
+        valid.reserveCapacity(4)
+        var totalPayload = 1
+        for frame in framesNewestFirst {
+            if frame.isEmpty { continue }
+            if valid.count >= 4 { break }
+            let added = 2 + frame.count
+            if totalPayload + added > 1200 { break }
+            valid.append(frame)
+            totalPayload += added
+        }
+        guard let first = valid.first else { return (Data(), false) }
+        guard valid.count >= 2 else { return (first, false) }
+
+        var out = Data(capacity: totalPayload)
+        out.append(UInt8(valid.count & 0xFF))
+        for frame in valid {
+            let len = UInt16(frame.count & 0xFFFF)
+            out.append(UInt8((len >> 8) & 0xFF))
+            out.append(UInt8(len & 0xFF))
+            out.append(frame)
+        }
+        return (out, true)
+    }
+
+    static func unpackFrames(payload: Data, flags: UInt8) -> [Data] {
+        if (flags & flagMultiFrame) != 0, payload.count >= 4 {
+            let s = payload.startIndex
+            let end = s + payload.count
+            let count = Int(payload[s])
+            if count >= 1 && count <= 8 {
+                var out: [Data] = []
+                out.reserveCapacity(count)
+                var offset = s + 1
+                var ok = true
+                for _ in 0..<count {
+                    if offset + 2 > end {
+                        ok = false
+                        break
+                    }
+                    let len = (Int(payload[offset]) << 8) | Int(payload[offset + 1])
+                    offset += 2
+                    if len < 1 || offset + len > end {
+                        ok = false
+                        break
+                    }
+                    out.append(payload.subdata(in: offset..<(offset + len)))
+                    offset += len
+                }
+                if ok && !out.isEmpty {
+                    return out
+                }
+            }
+        }
+        if (flags & flagFecPresent) != 0 {
+            let (curr, prev) = unpackDualFrame(payload: payload, flags: flags)
+            if let p = prev, !p.isEmpty {
+                return [curr, p]
+            }
+            return curr.isEmpty ? [] : [curr]
+        }
+        return payload.isEmpty ? [] : [payload]
     }
 }
 

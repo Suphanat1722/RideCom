@@ -19,12 +19,15 @@ sealed class PopResult {
  * Distinguishes real mid-stream packet loss from end-of-talkspurt (VOX silence) so pause gaps
  * never inflate packet-loss telemetry or push the adaptive buffer to maximum latency.
  */
-class JitterBuffer(preset: JitterPreset = JitterPreset.BALANCED) {
-    private val capacity = 32
+class JitterBuffer(
+    preset: JitterPreset = JitterPreset.BALANCED,
+    private val isMusicStream: Boolean = false
+) {
+    private val capacity = if (isMusicStream) 64 else 32
     private val slots = arrayOfNulls<Slot>(capacity)
 
     private var preset: JitterPreset = preset
-    private var currentTargetFrames: Int = preset.targetFrames
+    private var currentTargetFrames: Int = if (isMusicStream) MUSIC_TARGET_FRAMES else preset.targetFrames
     private var initialized = false
     private var buffering = true
     private var nextReadSeq = 0
@@ -44,7 +47,7 @@ class JitterBuffer(preset: JitterPreset = JitterPreset.BALANCED) {
     @Synchronized
     fun setPreset(newPreset: JitterPreset) {
         preset = newPreset
-        currentTargetFrames = newPreset.targetFrames
+        currentTargetFrames = if (isMusicStream) MUSIC_TARGET_FRAMES else newPreset.targetFrames
     }
 
     @Synchronized
@@ -89,7 +92,8 @@ class JitterBuffer(preset: JitterPreset = JitterPreset.BALANCED) {
                 return
             }
             val diffFromRead = seqDiff(normSeq, nextReadSeq)
-            if (diffFromRead < -25 || diffFromRead > 25) {
+            val resyncLimit = if (isMusicStream) 52 else 25
+            if (diffFromRead < -resyncLimit || diffFromRead > resyncLimit) {
                 slots.fill(null)
                 nextReadSeq = normSeq
                 highestSeenSeq = normSeq
@@ -125,8 +129,8 @@ class JitterBuffer(preset: JitterPreset = JitterPreset.BALANCED) {
                 bufferingWaitPops = 0
             } else {
                 bufferingWaitPops++
-                // If a stray short packet sits uncompleted for 200ms (10 pops), flush it
-                if (bufferingWaitPops >= 10) {
+                val maxWaitPops = if (isMusicStream) 36 else 10
+                if (bufferingWaitPops >= maxWaitPops) {
                     rearmForNextTalkspurt()
                 }
                 return PopResult.Buffering
@@ -134,7 +138,7 @@ class JitterBuffer(preset: JitterPreset = JitterPreset.BALANCED) {
         }
 
         // Gentle catch-up: skip only 1 frame at a time if buffer grows too deep
-        val maxAllowedDepth = (currentTargetFrames + 6).coerceAtMost(14)
+        val maxAllowedDepth = if (isMusicStream) 28 else (currentTargetFrames + 6).coerceAtMost(14)
         if (bufferedDepth > maxAllowedDepth) {
             slots[nextReadSeq % capacity] = null
             nextReadSeq = (nextReadSeq + 1) and 0xFFFF
@@ -150,7 +154,7 @@ class JitterBuffer(preset: JitterPreset = JitterPreset.BALANCED) {
             }
             consecutiveMissing = 0
             totalExpected++
-            if (preset.adaptive) {
+            if (preset.adaptive && !isMusicStream) {
                 stableReads++
                 // Shrink after 3 seconds (150 frames) of 0-loss stability, never below 40ms (2 frames)
                 if (stableReads >= 150 && currentTargetFrames > 2) {
@@ -170,7 +174,8 @@ class JitterBuffer(preset: JitterPreset = JitterPreset.BALANCED) {
         if (!newerPacketsQueued) {
             // We are at the tail of the stream: could be talkspurt end (VOX closed) or jitter delay.
             // Hold loss accounting until a subsequent packet actually arrives.
-            if (consecutiveMissing >= 6) {
+            val rearmMissingLimit = if (isMusicStream) 25 else 6
+            if (consecutiveMissing >= rearmMissingLimit) {
                 rearmForNextTalkspurt()
                 return PopResult.Buffering
             }
@@ -186,7 +191,7 @@ class JitterBuffer(preset: JitterPreset = JitterPreset.BALANCED) {
         totalExpected++
         totalLost++
         stableReads = 0
-        if (preset.adaptive && currentTargetFrames < 5) {
+        if (preset.adaptive && !isMusicStream && currentTargetFrames < 5) {
             currentTargetFrames++
         }
 
@@ -206,7 +211,7 @@ class JitterBuffer(preset: JitterPreset = JitterPreset.BALANCED) {
         totalLost += pendingLost
         pendingLost = 0
         stableReads = 0
-        if (preset.adaptive && currentTargetFrames < 5) {
+        if (preset.adaptive && !isMusicStream && currentTargetFrames < 5) {
             currentTargetFrames++
         }
     }
@@ -238,5 +243,9 @@ class JitterBuffer(preset: JitterPreset = JitterPreset.BALANCED) {
         if (diff > 32768) diff -= 65536
         if (diff < -32768) diff += 65536
         return diff
+    }
+
+    companion object {
+        const val MUSIC_TARGET_FRAMES = 12
     }
 }

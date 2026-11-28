@@ -11,7 +11,7 @@ final class UdpIntercomManager {
     private var txVoiceSeq: UInt16 = 0
     private var txMusicSeq: UInt16 = 0
     private var prevVoiceOpus: Data?
-    private var prevMusicOpus: Data?
+    private var recentMusicFrames: [Data] = []
     private var pendingCoalescedMusic: Data?
     private let lock = NSLock()
 
@@ -58,7 +58,7 @@ final class UdpIntercomManager {
         self.sockFd = fd
         self.isRunning = true
         self.prevVoiceOpus = nil
-        self.prevMusicOpus = nil
+        self.recentMusicFrames.removeAll(keepingCapacity: true)
         self.pendingCoalescedMusic = nil
         self.lockedSenderId = nil
         self.consecutiveSendErrors = 0
@@ -178,15 +178,20 @@ final class UdpIntercomManager {
         sendRaw(packet, toIp: ip, port: portToUse, fd: fd)
     }
 
-    func sendMusic(opusPayload: Data, flags: UInt8, coalesceDuringVoice: Bool = false) {
+    func sendMusic(opusPayload: Data, flags: UInt8, coalesce: Bool = true) {
         lock.lock()
         guard isRunning, sockFd >= 0, let ip = peerIp else {
             lock.unlock()
             return
         }
         let isEnd = (flags & RideComProtocol.flagTalkspurtEnd) != 0
-        if coalesceDuringVoice && !isEnd && pendingCoalescedMusic == nil {
-            // Hold odd frame for 20ms so two consecutive music frames travel in 1 UDP packet (25 pps)
+        recentMusicFrames.insert(opusPayload, at: 0)
+        if recentMusicFrames.count > 4 {
+            recentMusicFrames.removeLast()
+        }
+
+        if coalesce && !isEnd && pendingCoalescedMusic == nil {
+            // Hold odd frame for 20ms so two consecutive music frames + 2 history frames travel in 1 UDP packet (25 pps)
             txMusicSeq = txMusicSeq &+ 1
             pendingCoalescedMusic = opusPayload
             lock.unlock()
@@ -195,16 +200,18 @@ final class UdpIntercomManager {
 
         let seq = txMusicSeq
         txMusicSeq = txMusicSeq &+ 1
-        let prev = pendingCoalescedMusic ?? prevMusicOpus
         pendingCoalescedMusic = nil
-        prevMusicOpus = isEnd ? nil : opusPayload
+        let framesToPack = recentMusicFrames
+        if isEnd {
+            recentMusicFrames.removeAll(keepingCapacity: true)
+        }
         let portToUse = peerPort
         let fd = sockFd
         lastMediaTxMs = ProcessInfo.processInfo.systemUptime * 1000.0
         lock.unlock()
 
-        let (wirePayload, hasRedundant) = RideComProtocol.packDualFrame(current: opusPayload, previous: prev)
-        let finalFlags = hasRedundant ? (flags | RideComProtocol.flagFecPresent) : flags
+        let (wirePayload, isMulti) = RideComProtocol.packMultiFrame(framesToPack)
+        let finalFlags = isMulti ? (flags | RideComProtocol.flagMultiFrame) : flags
 
         let packet = RideComPacket(
             type: .music,
@@ -229,6 +236,7 @@ final class UdpIntercomManager {
         let ip = peerIp
         let portToUse = peerPort
         sockFd = -1
+        recentMusicFrames.removeAll(keepingCapacity: false)
         pendingCoalescedMusic = nil
         lockedSenderId = nil
         lock.unlock()

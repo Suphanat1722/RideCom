@@ -34,12 +34,15 @@ final class JitterBuffer {
         let flags: UInt8
     }
 
-    private let lock = NSLock()
-    private let capacity = 32
-    private var slots: [Slot?] = Array(repeating: nil, count: 32)
+    private static let musicTargetFrames = 12
 
-    private var preset: JitterPreset = .auto
-    private var currentTargetFrames: Int = 3
+    private let lock = NSLock()
+    private let isMusicStream: Bool
+    private let capacity: Int
+    private var slots: [Slot?]
+
+    private var preset: JitterPreset
+    private var currentTargetFrames: Int
     private var initialized = false
     private var buffering = true
     private var nextReadSeq = 0
@@ -52,11 +55,20 @@ final class JitterBuffer {
     private(set) var totalExpected: Int64 = 0
     private(set) var totalLost: Int64 = 0
 
+    init(preset: JitterPreset = .auto, isMusicStream: Bool = false) {
+        self.preset = preset
+        self.isMusicStream = isMusicStream
+        let cap = isMusicStream ? 64 : 32
+        self.capacity = cap
+        self.slots = Array(repeating: nil, count: cap)
+        self.currentTargetFrames = isMusicStream ? Self.musicTargetFrames : preset.targetFrames
+    }
+
     func setPreset(_ newPreset: JitterPreset) {
         lock.lock()
         defer { lock.unlock() }
         preset = newPreset
-        currentTargetFrames = newPreset.targetFrames
+        currentTargetFrames = isMusicStream ? Self.musicTargetFrames : newPreset.targetFrames
     }
 
     func reset() {
@@ -98,7 +110,8 @@ final class JitterBuffer {
                 return
             }
             let diffFromRead = seqDiff(normSeq, nextReadSeq)
-            if diffFromRead < -25 || diffFromRead > 25 {
+            let resyncLimit = isMusicStream ? 52 : 25
+            if diffFromRead < -resyncLimit || diffFromRead > resyncLimit {
                 slots = Array(repeating: nil, count: capacity)
                 nextReadSeq = normSeq
                 highestSeenSeq = normSeq
@@ -135,14 +148,15 @@ final class JitterBuffer {
                 bufferingWaitPops = 0
             } else {
                 bufferingWaitPops += 1
-                if bufferingWaitPops >= 10 {
+                let maxWaitPops = isMusicStream ? 36 : 10
+                if bufferingWaitPops >= maxWaitPops {
                     rearmUnlocked()
                 }
                 return .buffering
             }
         }
 
-        let maxAllowedDepth = min(currentTargetFrames + 6, 14)
+        let maxAllowedDepth = isMusicStream ? 28 : min(currentTargetFrames + 6, 14)
         if bufferedDepth > maxAllowedDepth {
             slots[nextReadSeq % capacity] = nil
             nextReadSeq = (nextReadSeq + 1) & 0xFFFF
@@ -157,7 +171,7 @@ final class JitterBuffer {
             }
             consecutiveMissing = 0
             totalExpected += 1
-            if preset.isAdaptive {
+            if preset.isAdaptive && !isMusicStream {
                 stableReads += 1
                 if stableReads >= 150 && currentTargetFrames > 2 {
                     currentTargetFrames -= 1
@@ -174,7 +188,8 @@ final class JitterBuffer {
         let newerPacketsQueued = seqDiff(highestSeenSeq, nextReadSeq) > 0
         consecutiveMissing += 1
         if !newerPacketsQueued {
-            if consecutiveMissing >= 6 {
+            let rearmMissingLimit = isMusicStream ? 25 : 6
+            if consecutiveMissing >= rearmMissingLimit {
                 rearmUnlocked()
                 return .buffering
             }
@@ -189,7 +204,7 @@ final class JitterBuffer {
         totalExpected += 1
         totalLost += 1
         stableReads = 0
-        if preset.isAdaptive && currentTargetFrames < 5 {
+        if preset.isAdaptive && !isMusicStream && currentTargetFrames < 5 {
             currentTargetFrames += 1
         }
 
@@ -208,7 +223,7 @@ final class JitterBuffer {
         totalLost += Int64(pendingLost)
         pendingLost = 0
         stableReads = 0
-        if preset.isAdaptive && currentTargetFrames < 5 {
+        if preset.isAdaptive && !isMusicStream && currentTargetFrames < 5 {
             currentTargetFrames += 1
         }
     }
