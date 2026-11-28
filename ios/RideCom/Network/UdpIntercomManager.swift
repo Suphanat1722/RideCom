@@ -26,6 +26,8 @@ final class UdpIntercomManager {
     private var lastObservedLocalIp: String?
     private var consecutiveSendErrors: Int = 0
     private var keepAliveScanTicks: Int = 0
+    private var keepAliveOnlineTicks: Int = 0
+    private var lastMediaTxMs: Double = 0
 
     private let rxQueue = DispatchQueue(label: "com.ridecom.udp.rx", qos: .userInteractive)
     private let keepAliveQueue = DispatchQueue(label: "com.ridecom.udp.keepalive", qos: .utility)
@@ -61,6 +63,8 @@ final class UdpIntercomManager {
         self.lockedSenderId = nil
         self.consecutiveSendErrors = 0
         self.keepAliveScanTicks = 0
+        self.keepAliveOnlineTicks = 0
+        self.lastMediaTxMs = 0
         self.lastObservedLocalIp = PeerDiscovery.getLocalWifiIp()
         let trimmedTarget = targetHost?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let host = trimmedTarget, !host.isEmpty {
@@ -81,7 +85,7 @@ final class UdpIntercomManager {
         }
 
         let timer = DispatchSource.makeTimerSource(queue: keepAliveQueue)
-        timer.schedule(deadline: .now() + .milliseconds(200), repeating: .seconds(1))
+        timer.schedule(deadline: .now() + .milliseconds(200), repeating: .milliseconds(400))
         timer.setEventHandler { [weak self] in
             self?.sendKeepAliveTick()
         }
@@ -156,6 +160,7 @@ final class UdpIntercomManager {
         prevVoiceOpus = isEnd ? nil : opusPayload
         let portToUse = peerPort
         let fd = sockFd
+        lastMediaTxMs = ProcessInfo.processInfo.systemUptime * 1000.0
         lock.unlock()
 
         let (wirePayload, hasRedundant) = RideComProtocol.packDualFrame(current: opusPayload, previous: prev)
@@ -195,6 +200,7 @@ final class UdpIntercomManager {
         prevMusicOpus = isEnd ? nil : opusPayload
         let portToUse = peerPort
         let fd = sockFd
+        lastMediaTxMs = ProcessInfo.processInfo.systemUptime * 1000.0
         lock.unlock()
 
         let (wirePayload, hasRedundant) = RideComProtocol.packDualFrame(current: opusPayload, previous: prev)
@@ -267,7 +273,7 @@ final class UdpIntercomManager {
             let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
             if received <= 0 {
                 lock.lock()
-                let alive = lastPeerRxMs > 0 && (nowMs - lastPeerRxMs) < 3500.0
+                let alive = lockedSenderId != nil && lastPeerRxMs > 0 && (nowMs - lastPeerRxMs) < 8000.0
                 let name = peerName
                 let ip = peerIp ?? ""
                 let rtt = alive ? rttMs : 0
@@ -290,7 +296,7 @@ final class UdpIntercomManager {
                 : nil
 
             lock.lock()
-            let wasAlive = lockedSenderId != nil && lastPeerRxMs > 0 && (nowMs - lastPeerRxMs) < 3500.0
+            let wasAlive = lockedSenderId != nil && lastPeerRxMs > 0 && (nowMs - lastPeerRxMs) < 8000.0
             var accepted = false
             if wasAlive {
                 if packet.senderId == lockedSenderId {
@@ -406,11 +412,14 @@ final class UdpIntercomManager {
             lock.unlock()
             return
         }
+        let nowCheck = ProcessInfo.processInfo.systemUptime * 1000.0
+        let currentlyAlive = lockedSenderId != nil && lastPeerRxMs > 0 && (nowCheck - lastPeerRxMs) < 8000.0
         let ipChanged = (currentLocalIp != nil && currentLocalIp != lastObservedLocalIp)
         if ipChanged {
             lastObservedLocalIp = currentLocalIp
         }
-        let needsRebind = ipChanged || consecutiveSendErrors >= 5
+        // Only recreate BSD socket when offline so live calls are never interrupted.
+        let needsRebind = !currentlyAlive && (ipChanged || consecutiveSendErrors >= 6)
         lock.unlock()
 
         if needsRebind {
@@ -423,42 +432,46 @@ final class UdpIntercomManager {
             return
         }
         let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
-        let alive = lockedSenderId != nil && lastPeerRxMs > 0 && (nowMs - lastPeerRxMs) < 3500.0
+        let alive = lockedSenderId != nil && lastPeerRxMs > 0 && (nowMs - lastPeerRxMs) < 8000.0
         let currentPeerIp = peerIp
         let hasPinnedIp = (pinnedPeerIp != nil && !(pinnedPeerIp?.isEmpty ?? true))
         let hasExpectedName = (expectedPeerName != nil && !(expectedPeerName?.isEmpty ?? true))
         let fd = sockFd
         let scanTicks = keepAliveScanTicks
+        let onlineTicks = keepAliveOnlineTicks
+        let isIdleSilence = (nowMs - lastMediaTxMs) >= 320.0
         if !alive {
             keepAliveScanTicks += 1
+            keepAliveOnlineTicks = 0
         } else {
             keepAliveScanTicks = 0
+            keepAliveOnlineTicks += 1
         }
         lock.unlock()
 
         if !alive {
-            let helloData = Data(localName.utf8)
-            if let ip = currentPeerIp, !ip.isEmpty {
-                sendControl(type: .hello, payload: helloData)
-            }
-            // Broadcast HELLO in Auto-Discovery mode, OR in Smart Reconnect mode if saved IP is stale
-            // (e.g. Android 11+ randomized Hotspot subnet on reboot).
-            let allowBroadcast = !hasPinnedIp || (hasExpectedName && scanTicks >= 2)
-            if allowBroadcast {
-                let targets = PeerDiscovery.getBroadcastTargets()
-                if !targets.isEmpty {
-                    let pkt = RideComPacket(
-                        type: .hello,
-                        senderId: senderId,
-                        timestampMs: currentUptimeMs32(),
-                        payload: helloData
-                    ).encode()
-                    for targetIp in targets where targetIp != currentPeerIp {
-                        sendRaw(pkt, toIp: targetIp, port: port, fd: fd)
+            if scanTicks % 2 == 0 {
+                let helloData = Data(localName.utf8)
+                if let ip = currentPeerIp, !ip.isEmpty {
+                    sendControl(type: .hello, payload: helloData)
+                }
+                let allowBroadcast = !hasPinnedIp || (hasExpectedName && scanTicks >= 4)
+                if allowBroadcast {
+                    let targets = PeerDiscovery.getBroadcastTargets()
+                    if !targets.isEmpty {
+                        let pkt = RideComPacket(
+                            type: .hello,
+                            senderId: senderId,
+                            timestampMs: currentUptimeMs32(),
+                            payload: helloData
+                        ).encode()
+                        for targetIp in targets where targetIp != currentPeerIp {
+                            sendRaw(pkt, toIp: targetIp, port: port, fd: fd)
+                        }
                     }
                 }
             }
-        } else if currentPeerIp != nil {
+        } else if currentPeerIp != nil && (isIdleSilence || onlineTicks % 5 == 0) {
             var nowBE = Int64(nowMs).bigEndian
             let payload = withUnsafeBytes(of: &nowBE) { Data($0) }
             sendControl(type: .ping, payload: payload)

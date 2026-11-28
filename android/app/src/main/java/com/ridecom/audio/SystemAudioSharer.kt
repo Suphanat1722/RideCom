@@ -14,16 +14,82 @@ import android.os.SystemClock
 import androidx.annotation.RequiresApi
 import com.ridecom.protocol.RideComProtocol
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.cos
+import kotlin.math.pow
+import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.math.tanh
 
 /**
  * Captures playback audio from other Android apps (Spotify, YouTube, Chrome, TikTok, etc.)
  * via Android 10+ AudioPlaybackCapture (MediaProjection).
  *
  * Captures at the hardware mixer's native 48,000 Hz Stereo PCM_16BIT (avoiding Samsung AudioFlinger
- * r_submix 16kHz FAST-mixer float corruption on Spotify AAudio!) and downconverts in-process via a
- * clean 3:1 anti-aliasing decimator to 16,000 Hz Mono.
+ * r_submix 16kHz FAST-mixer float corruption on Spotify AAudio!), downconverts via 3:1 anti-aliasing
+ * decimator to 16,000 Hz Mono, shapes with a 3-stage helmet clarity EQ (95Hz HPF + -2.5dB@270Hz +
+ * +4.5dB@3.8kHz), and normalizes level via slow-RMS Auto-Leveler so shared music is loud & clear.
  */
 class SystemAudioSharer {
+    private class MusicBiquad {
+        private var b0 = 1.0
+        private var b1 = 0.0
+        private var b2 = 0.0
+        private var a1 = 0.0
+        private var a2 = 0.0
+        private var z1 = 0.0
+        private var z2 = 0.0
+
+        fun reset() {
+            z1 = 0.0
+            z2 = 0.0
+        }
+
+        fun setHighPass(fs: Double, fc: Double, q: Double) {
+            val w0 = 2.0 * Math.PI * fc / fs
+            val cosw = cos(w0)
+            val alpha = sin(w0) / (2.0 * q)
+            val a0 = 1.0 + alpha
+            b0 = ((1.0 + cosw) * 0.5) / a0
+            b1 = (-(1.0 + cosw)) / a0
+            b2 = ((1.0 + cosw) * 0.5) / a0
+            a1 = (-2.0 * cosw) / a0
+            a2 = (1.0 - alpha) / a0
+        }
+
+        fun setLowPass(fs: Double, fc: Double, q: Double) {
+            val w0 = 2.0 * Math.PI * fc / fs
+            val cosw = cos(w0)
+            val alpha = sin(w0) / (2.0 * q)
+            val a0 = 1.0 + alpha
+            b0 = ((1.0 - cosw) * 0.5) / a0
+            b1 = (1.0 - cosw) / a0
+            b2 = ((1.0 - cosw) * 0.5) / a0
+            a1 = (-2.0 * cosw) / a0
+            a2 = (1.0 - alpha) / a0
+        }
+
+        fun setPeakingEq(fs: Double, fc: Double, q: Double, gainDb: Double) {
+            val a = 10.0.pow(gainDb / 40.0)
+            val w0 = 2.0 * Math.PI * fc / fs
+            val cosw = cos(w0)
+            val alpha = sin(w0) / (2.0 * q)
+            val a0 = 1.0 + alpha / a
+            b0 = (1.0 + alpha * a) / a0
+            b1 = (-2.0 * cosw) / a0
+            b2 = (1.0 - alpha * a) / a0
+            a1 = (-2.0 * cosw) / a0
+            a2 = (1.0 - alpha / a) / a0
+        }
+
+        fun process(x: Float): Float {
+            val input = x.toDouble()
+            val out = b0 * input + z1
+            z1 = b1 * input - a1 * out + z2
+            z2 = b2 * input - a2 * out
+            return out.toFloat()
+        }
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
 
@@ -38,10 +104,11 @@ class SystemAudioSharer {
     private var consecutiveSilentFrames = 0
     private var lastSample: Short = 0
 
-    // 2nd-order Butterworth anti-aliasing Biquad LPF (fc=7.3kHz @ 48kHz) + 16kHz High-Shelf Air Enhancer
-    private var bqZ1: Float = 0f
-    private var bqZ2: Float = 0f
-    private var prev16kSample: Float = 0f
+    // 48kHz anti-aliasing LPF + 16kHz 3-stage helmet clarity EQ (sub-cut + anti-mud + 3.8kHz presence)
+    private val aaLpf = MusicBiquad().apply { setLowPass(48000.0, 7600.0, 0.70710678) }
+    private val subHpf = MusicBiquad().apply { setHighPass(16000.0, 95.0, 0.70710678) }
+    private val deMudEq = MusicBiquad().apply { setPeakingEq(16000.0, 270.0, 0.90, -2.5) }
+    private val presenceEq = MusicBiquad().apply { setPeakingEq(16000.0, 3800.0, 0.75, 4.5) }
 
     private var mediaProjection: MediaProjection? = null
     private var projectionCallback: MediaProjection.Callback? = null
@@ -52,10 +119,10 @@ class SystemAudioSharer {
         private set
     @Volatile var isReceivingAudio: Boolean = false
         private set
-    @Volatile var volume: Float = 0.85f
+    @Volatile var volume: Float = 1.0f
 
-    private var currentDuckGain: Float = 1.0f
-    private var lastSpeechMs: Long = 0L
+    private var smoothedRms: Float = 0.08f
+    private var autoMakeupGain: Float = 1.0f
     @Volatile private var lastActiveSignalMs: Long = 0L
 
     private data class CaptureSpec(
@@ -103,9 +170,10 @@ class SystemAudioSharer {
                 consecutiveUnderruns = 0
                 consecutiveSilentFrames = 0
                 lastSample = 0
-                bqZ1 = 0f
-                bqZ2 = 0f
-                prev16kSample = 0f
+                aaLpf.reset()
+                subHpf.reset()
+                deMudEq.reset()
+                presenceEq.reset()
             }
 
             mediaProjection = projection
@@ -113,8 +181,8 @@ class SystemAudioSharer {
             running.set(true)
             isSharing = true
             isReceivingAudio = false
-            currentDuckGain = 1.0f
-            lastSpeechMs = 0L
+            smoothedRms = 0.08f
+            autoMakeupGain = 1.0f
             lastActiveSignalMs = 0L
 
             spec.record.startRecording()
@@ -212,43 +280,36 @@ class SystemAudioSharer {
 
         if (decimation == 1 && channels == 1) {
             val n = minOf(totalFrames, out16k.size)
-            System.arraycopy(raw, 0, out16k, 0, n)
+            for (i in 0 until n) {
+                var s = raw[i].toFloat()
+                s = subHpf.process(s)
+                s = deMudEq.process(s)
+                s = presenceEq.process(s)
+                out16k[i] = softLimitPcm16(s.toInt())
+            }
             return n
         }
 
-        // 2nd-order Butterworth anti-aliasing Biquad LPF (fs=48kHz, fc=7300Hz, Q=0.80)
-        // Keeps passband 0-6.5kHz flat while rejecting >8kHz aliasing, followed by a
-        // +3.2dB High-Shelf Treble Air Enhancer at 16kHz so shared music sounds crisp and open.
+        // 48kHz anti-aliasing LPF (7.6kHz) during 3:1 decimation + 16kHz 3-stage Helmet Clarity EQ
         var outIdx = 0
         var frameIdx = 0
-        var z1 = bqZ1
-        var z2 = bqZ2
-        var prev16k = prev16kSample
         while (frameIdx + decimation <= totalFrames && outIdx < out16k.size) {
-            var filtered = 0f
+            var decimated = 0f
             for (d in 0 until decimation) {
                 val base = (frameIdx + d) * channels
-                // Equal-power stereo-to-mono sum (0.65f recovers -2.3dB of stereo side energy)
                 val mono = if (channels == 2) {
-                    (raw[base].toInt() + raw[base + 1].toInt()) * 0.65f
+                    (raw[base].toInt() + raw[base + 1].toInt()) * 0.60f
                 } else {
                     raw[base].toFloat()
                 }
-                val y = 0.1399810f * mono + z1
-                z1 = 0.2799620f * mono - (-0.7642278f) * y + z2
-                z2 = 0.1399810f * mono - 0.3241517f * y
-                filtered = y
+                decimated = aaLpf.process(mono)
             }
-            // High-shelf treble presence enhancer (+3.2dB above 3.8kHz @ 16kHz)
-            val highDiff = filtered - prev16k
-            prev16k = filtered
-            val crisp = filtered + 0.28f * highDiff
-            out16k[outIdx++] = softLimitPcm16(crisp.toInt())
+            var shaped = subHpf.process(decimated)
+            shaped = deMudEq.process(shaped)
+            shaped = presenceEq.process(shaped)
+            out16k[outIdx++] = softLimitPcm16(shaped.toInt())
             frameIdx += decimation
         }
-        bqZ1 = z1
-        bqZ2 = z2
-        prev16kSample = prev16k
         return outIdx
     }
 
@@ -287,17 +348,13 @@ class SystemAudioSharer {
     }
 
     /**
-     * Pulls the next continuous 20ms frame scaled by volume + smooth auto voice ducking.
+     * Pulls the next continuous 20ms frame scaled by slow-RMS Auto-Leveler + user Mix boost.
+     * TX stream is never pre-ducked here so receiver applies single-point ducking cleanly.
      */
-    fun nextFrame(speechActive: Boolean, nowMs: Long): ShortArray? {
+    fun nextFrame(nowMs: Long): ShortArray? {
         if (!isSharing) return null
 
         isReceivingAudio = (lastActiveSignalMs > 0L && (nowMs - lastActiveSignalMs) < 1500L)
-
-        if (speechActive) {
-            lastSpeechMs = nowMs
-        }
-        val shouldDuck = lastSpeechMs > 0L && (nowMs - lastSpeechMs) <= 650L
 
         val out = ShortArray(RideComProtocol.FRAME_SAMPLES)
         synchronized(ringLock) {
@@ -341,12 +398,21 @@ class SystemAudioSharer {
             }
         }
 
-        val targetDuck = if (shouldDuck) 0.25f else 1.0f
-        val alpha = if (targetDuck < currentDuckGain) 0.35f else 0.06f
-        currentDuckGain += (targetDuck - currentDuckGain) * alpha
+        var sumSq = 0.0
+        for (i in out.indices) {
+            val s = out[i] / 32768.0
+            sumSq += s * s
+        }
+        val frameRms = sqrt(sumSq / out.size).toFloat()
+        if (frameRms > 0.004f) {
+            smoothedRms = 0.90f * smoothedRms + 0.10f * frameRms
+            val desiredMakeup = (0.135f / smoothedRms.coerceAtLeast(0.015f)).coerceIn(0.85f, 4.0f)
+            val alpha = if (desiredMakeup < autoMakeupGain) 0.25f else 0.02f
+            autoMakeupGain += (desiredMakeup - autoMakeupGain) * alpha
+        }
 
-        // Supports up to 150% (1.50f) boost with soft-knee limiting so quiet YouTube videos play loud & clear
-        val gain = volume.coerceIn(0.05f, 1.50f) * currentDuckGain
+        // Supports up to 200% (2.00f) boost + Auto-Leveler with smooth tanh comfort ceiling
+        val gain = volume.coerceIn(0.05f, 2.00f) * autoMakeupGain
         var peakAbs = 0
         for (i in out.indices) {
             val v = softLimitPcm16((out[i] * gain).toInt())
@@ -392,30 +458,36 @@ class SystemAudioSharer {
             consecutiveUnderruns = 0
             consecutiveSilentFrames = 0
             lastSample = 0
-            bqZ1 = 0f
-            bqZ2 = 0f
-            prev16kSample = 0f
+            aaLpf.reset()
+            subHpf.reset()
+            deMudEq.reset()
+            presenceEq.reset()
         }
-        currentDuckGain = 1.0f
-        lastSpeechMs = 0L
+        smoothedRms = 0.08f
+        autoMakeupGain = 1.0f
         lastActiveSignalMs = 0L
     }
 
     companion object {
         fun softLimitPcm16(sample: Int): Short {
-            val clamped = when {
-                sample > 28000 -> 28000 + ((sample - 28000) / 4)
-                sample < -28000 -> -28000 + ((sample + 28000) / 4)
-                else -> sample
-            }
-            return clamped.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            val absS = kotlin.math.abs(sample)
+            if (absS <= 17000) return sample.toShort()
+            val sign = if (sample >= 0) 1 else -1
+            val excess = (absS - 17000).toDouble() / 5200.0
+            val soft = 17000 + (5200.0 * tanh(excess)).toInt()
+            return (sign * soft).coerceIn(-22200, 22200).toShort()
         }
 
         fun mixInto(target: ShortArray, music: ShortArray) {
             for (i in target.indices) {
                 // Soft-knee saturating mixer prevents harsh clipping when voice + music peak together
                 val sum = target[i].toInt() + music[i].toInt()
-                target[i] = softLimitPcm16(sum)
+                val clamped = when {
+                    sum > 23000 -> 23000 + ((sum - 23000) / 4)
+                    sum < -23000 -> -23000 + ((sum + 23000) / 4)
+                    else -> sum
+                }
+                target[i] = clamped.coerceIn(-27500, 27500).toShort()
             }
         }
     }

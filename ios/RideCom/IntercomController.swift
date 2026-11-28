@@ -69,10 +69,10 @@ final class IntercomController: ObservableObject {
     @Published var musicPlaying = false
     @Published var musicTrackTitle = ""
     @Published var remoteMusicPlaying = false
-    @Published var musicVolume: Float = 0.85 {
+    @Published var musicVolume: Float = 1.0 {
         didSet {
             musicSharer.volume = musicVolume
-            UserDefaults.standard.set(musicVolume, forKey: "ridecom_music_vol_v2")
+            UserDefaults.standard.set(musicVolume, forKey: "ridecom_music_vol_v3")
         }
     }
 
@@ -108,6 +108,7 @@ final class IntercomController: ObservableObject {
     private var wasPlayingRemoteVoice = false
     private var wasPlayingRemoteMusic = false
     private var rxMusicDuckGain: Float = 1.0
+    private var localMusicDuckGain: Float = 1.0
     private var lastRemoteVoiceMs: Double = 0
     private var lastRemoteMusicMs: Double = 0
     private var uiTick = 0
@@ -140,8 +141,8 @@ final class IntercomController: ObservableObject {
         if ud.object(forKey: "ridecom_audio_cues") != nil {
             audioCuesEnabled = ud.bool(forKey: "ridecom_audio_cues")
         }
-        if ud.object(forKey: "ridecom_music_vol_v2") != nil {
-            musicVolume = ud.float(forKey: "ridecom_music_vol_v2")
+        if ud.object(forKey: "ridecom_music_vol_v3") != nil {
+            musicVolume = ud.float(forKey: "ridecom_music_vol_v3")
         }
 
         voxGate.thresholdDb = voxThresholdDb
@@ -216,6 +217,7 @@ final class IntercomController: ObservableObject {
             wasPlayingRemoteVoice = false
             wasPlayingRemoteMusic = false
             rxMusicDuckGain = 1.0
+            localMusicDuckGain = 1.0
             lastRemoteVoiceMs = 0
             lastRemoteMusicMs = 0
             stateLock.unlock()
@@ -621,8 +623,17 @@ final class IntercomController: ObservableObject {
         }
         wasPlayingRemoteMusic = hasRemoteMusic
 
+        // 3. Pull Local RideDJ music on exact 20ms render clock (zero underruns):
+        // Transmit full-level audio to partner and apply smooth ducking ONLY to local helmet playback.
+        let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
+        stateLock.lock()
+        let duckForLocal = localSpeakingForDuck || ((nowMs - lastRemoteVoiceMs) < 550.0)
+        let voiceCoalesce = txLocalVoiceActive
+        let prevTxMusic = wasTransmittingMusic
+        stateLock.unlock()
+
         if hasRemoteMusic {
-            let targetDuck: Float = hasRemoteVoice ? 0.30 : 1.0
+            let targetDuck: Float = (hasRemoteVoice || voiceCoalesce) ? 0.38 : 1.0
             let alpha: Float = targetDuck < rxMusicDuckGain ? 0.35 : 0.06
             rxMusicDuckGain += (targetDuck - rxMusicDuckGain) * alpha
             for i in 0..<RideComProtocol.frameSamples {
@@ -631,16 +642,17 @@ final class IntercomController: ObservableObject {
             MusicSharer.mix(remoteMusicSamples, into: outBuf)
         }
 
-        // 3. Pull Local RideDJ music on exact 20ms render clock (zero underruns) & dispatch TX async
-        let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
-        stateLock.lock()
-        let duckForLocal = localSpeakingForDuck || ((nowMs - lastRemoteVoiceMs) < 550.0)
-        let voiceCoalesce = txLocalVoiceActive
-        let prevTxMusic = wasTransmittingMusic
-        stateLock.unlock()
-
-        if let localMusic = musicSharer.nextFrame(voiceActive: duckForLocal) {
-            MusicSharer.mix(localMusic, into: outBuf)
+        if let localMusic = musicSharer.nextFrame() {
+            let targetLocalDuck: Float = duckForLocal ? 0.38 : 1.0
+            let localAlpha: Float = targetLocalDuck < localMusicDuckGain ? 0.35 : 0.06
+            localMusicDuckGain += (targetLocalDuck - localMusicDuckGain) * localAlpha
+            var localMonitor = localMusic
+            if localMusicDuckGain < 0.99 {
+                for i in 0..<localMonitor.count {
+                    localMonitor[i] *= localMusicDuckGain
+                }
+            }
+            MusicSharer.mix(localMonitor, into: outBuf)
             stateLock.lock()
             wasTransmittingMusic = true
             stateLock.unlock()

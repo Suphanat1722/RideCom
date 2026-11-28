@@ -1,5 +1,6 @@
 package com.ridecom.network
 
+import android.net.Network
 import android.os.SystemClock
 import com.ridecom.protocol.PacketType
 import com.ridecom.protocol.RideComPacket
@@ -25,7 +26,7 @@ internal class PeerSessionFilter(
     private val localSenderId: Int,
     val pinnedHost: String? = null,
     val expectedPeerName: String? = null,
-    private val sessionTimeoutMs: Long = 3500L
+    private val sessionTimeoutMs: Long = 8000L
 ) {
     var lockedSenderId: Int? = null
         private set
@@ -100,7 +101,14 @@ class UdpIntercomClient(
     private var rxThread: Thread? = null
     private var keepAliveThread: Thread? = null
     private var sessionFilter: PeerSessionFilter = PeerSessionFilter(senderId)
+    @Volatile
     private var realGatewayIp: String? = null
+    @Volatile
+    private var boundNetwork: Network? = null
+    private var lastObservedLocalIp: String? = null
+    private val consecutiveSendErrors = AtomicInteger(0)
+    @Volatile
+    private var lastMediaTxMs: Long = 0L
 
     @Volatile
     private var prevVoiceOpus: ByteArray? = null
@@ -131,6 +139,45 @@ class UdpIntercomClient(
     var rttMs: Int = 0
         private set
 
+    private fun createAndBindSocket(): DatagramSocket {
+        val sock = DatagramSocket(null)
+        sock.reuseAddress = true
+        sock.broadcast = true
+        sock.soTimeout = 500
+        sock.sendBufferSize = 131072
+        sock.receiveBufferSize = 131072
+        sock.trafficClass = 0xB8 // DSCP EF (Expedited Forwarding for VoIP)
+        sock.bind(InetSocketAddress(this.bindPort))
+        boundNetwork?.let { net ->
+            try { net.bindSocket(sock) } catch (_: Throwable) {}
+        }
+        return sock
+    }
+
+    fun bindToNetwork(network: Network?) {
+        boundNetwork = network
+        val sock = socket
+        if (network != null && sock != null && !sock.isClosed) {
+            try { network.bindSocket(sock) } catch (_: Throwable) {}
+        }
+    }
+
+    fun updateGatewayHint(gwIp: String?) {
+        val trimmed = gwIp?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        realGatewayIp = trimmed
+    }
+
+    private fun rebindSocketLockedOrSwap() {
+        val oldSock = socket
+        try {
+            oldSock?.close()
+        } catch (_: Throwable) {}
+        try {
+            socket = createAndBindSocket()
+            consecutiveSendErrors.set(0)
+        } catch (_: Throwable) {}
+    }
+
     fun start(
         targetHost: String?,
         targetPort: Int = bindPort,
@@ -142,18 +189,13 @@ class UdpIntercomClient(
     ) {
         if (!running.compareAndSet(false, true)) return
 
-        val sock = DatagramSocket(null)
-        sock.reuseAddress = true
-        sock.broadcast = true
-        sock.soTimeout = 500
-        sock.sendBufferSize = 131072
-        sock.receiveBufferSize = 131072
-        sock.trafficClass = 0xB8 // DSCP EF (Expedited Forwarding for VoIP)
-        sock.bind(InetSocketAddress(this.bindPort))
-        socket = sock
+        socket = createAndBindSocket()
         peerPort = targetPort
         prevVoiceOpus = null
         prevMusicOpus = null
+        consecutiveSendErrors.set(0)
+        lastMediaTxMs = 0L
+        lastObservedLocalIp = PeerDiscovery.getLocalWifiIp()
         synchronized(musicTxLock) { pendingCoalescedMusic = null }
         realGatewayIp = gatewayHintIp?.trim()?.takeIf { it.isNotEmpty() }
         val normalizedTarget = targetHost?.trim()?.takeIf { it.isNotEmpty() }
@@ -167,8 +209,9 @@ class UdpIntercomClient(
             val buf = ByteArray(1500)
             val dgram = DatagramPacket(buf, buf.size)
             while (running.get()) {
+                val activeSock = socket ?: break
                 try {
-                    sock.receive(dgram)
+                    activeSock.receive(dgram)
                     val packet = RideComPacket.decode(dgram.data, dgram.length) ?: continue
                     if (packet.senderId == senderId) continue
 
@@ -238,6 +281,7 @@ class UdpIntercomClient(
                     onPeerUpdate(alive, peerName, peerAddress?.hostAddress ?: "", if (alive) rttMs else 0)
                 } catch (_: Throwable) {
                     if (!running.get()) break
+                    try { Thread.sleep(25L) } catch (_: InterruptedException) { break }
                 }
             }
         }, "RideCom-UdpRx").apply { start() }
@@ -250,33 +294,51 @@ class UdpIntercomClient(
             }
             val helloBytes = localName.toByteArray(Charsets.UTF_8)
             var scanTicks = 0
+            var aliveTick = 0
             while (running.get()) {
                 val now = SystemClock.elapsedRealtime()
                 val alive = sessionFilter.isSessionAlive(now)
                 val target = peerAddress
+                val currentLocalIp = PeerDiscovery.getLocalWifiIp()
+                val ipChanged = currentLocalIp != null && currentLocalIp != lastObservedLocalIp
+                if (ipChanged) {
+                    lastObservedLocalIp = currentLocalIp
+                }
+
+                // Never swap or rebind socket while live packets are flowing; only recover when offline.
+                if (!alive && (ipChanged || consecutiveSendErrors.get() >= 6)) {
+                    rebindSocketLockedOrSwap()
+                }
+
                 if (!alive) {
-                    if (target != null) {
-                        sendControlTo(PacketType.HELLO, helloBytes, target, peerPort)
-                    }
-                    // Broadcast HELLO in Auto-Discovery mode, OR in Smart Reconnect mode if the saved IP
-                    // is unreachable (e.g., Android 11+ randomized Hotspot subnet on reboot).
-                    val allowSubnetBroadcast = (normalizedTarget == null) ||
-                        (!sessionFilter.expectedPeerName.isNullOrBlank() && scanTicks >= 2)
-                    if (allowSubnetBroadcast) {
-                        for (bcastAddr in discoverBroadcastTargets()) {
-                            sendControlTo(PacketType.HELLO, helloBytes, bcastAddr, bindPort)
+                    aliveTick = 0
+                    if (scanTicks % 2 == 0) {
+                        if (target != null) {
+                            sendControlTo(PacketType.HELLO, helloBytes, target, peerPort)
+                        }
+                        val allowSubnetBroadcast = (normalizedTarget == null) ||
+                            (!sessionFilter.expectedPeerName.isNullOrBlank() && scanTicks >= 4)
+                        if (allowSubnetBroadcast) {
+                            for (bcastAddr in discoverBroadcastTargets()) {
+                                sendControlTo(PacketType.HELLO, helloBytes, bcastAddr, bindPort)
+                            }
                         }
                     }
                     scanTicks++
                 } else if (target != null) {
                     scanTicks = 0
-                    val pingPayload = ByteBuffer.allocate(8)
-                        .order(ByteOrder.BIG_ENDIAN)
-                        .putLong(now)
-                        .array()
-                    sendControl(PacketType.PING, pingPayload)
+                    // Silence-only 350ms Hotspot wake Ping: zero extra RF traffic while talking or playing music
+                    val isIdleSilence = (now - lastMediaTxMs) >= 300L
+                    if (isIdleSilence || (aliveTick % 6 == 0)) {
+                        val pingPayload = ByteBuffer.allocate(8)
+                            .order(ByteOrder.BIG_ENDIAN)
+                            .putLong(now)
+                            .array()
+                        sendControl(PacketType.PING, pingPayload)
+                    }
+                    aliveTick++
                 }
-                try { Thread.sleep(1000L) } catch (_: InterruptedException) { break }
+                try { Thread.sleep(350L) } catch (_: InterruptedException) { break }
             }
         }, "RideCom-KeepAlive").apply { start() }
     }
@@ -291,17 +353,22 @@ class UdpIntercomClient(
         prevVoiceOpus = if (isEnd) null else opusPayload
         val finalFlags = if (hasRedundant) (flags or RideComProtocol.FLAG_FEC_PRESENT) else flags
 
+        val now = SystemClock.elapsedRealtime()
+        lastMediaTxMs = now
         val packet = RideComPacket(
             type = PacketType.AUDIO,
             flags = finalFlags,
             sequence = seq,
             senderId = senderId,
-            timestampMs = SystemClock.elapsedRealtime(),
+            timestampMs = now,
             payload = wirePayload
         ).encode()
         try {
             sock.send(DatagramPacket(packet, packet.size, target, peerPort))
-        } catch (_: Throwable) {}
+            consecutiveSendErrors.set(0)
+        } catch (_: Throwable) {
+            consecutiveSendErrors.incrementAndGet()
+        }
     }
 
     fun sendMusic(opusPayload: ByteArray, flags: Int, coalesceDuringVoice: Boolean = false) {
@@ -332,17 +399,22 @@ class UdpIntercomClient(
             finalFlags = if (hasRedundant) (flags or RideComProtocol.FLAG_FEC_PRESENT) else flags
         }
 
+        val now = SystemClock.elapsedRealtime()
+        lastMediaTxMs = now
         val packet = RideComPacket(
             type = PacketType.MUSIC,
             flags = finalFlags,
             sequence = seq,
             senderId = senderId,
-            timestampMs = SystemClock.elapsedRealtime(),
+            timestampMs = now,
             payload = wirePayload
         ).encode()
         try {
             sock.send(DatagramPacket(packet, packet.size, target, peerPort))
-        } catch (_: Throwable) {}
+            consecutiveSendErrors.set(0)
+        } catch (_: Throwable) {
+            consecutiveSendErrors.incrementAndGet()
+        }
     }
 
     private fun sendControl(type: PacketType, payload: ByteArray) {
@@ -360,7 +432,10 @@ class UdpIntercomClient(
         ).encode()
         try {
             sock.send(DatagramPacket(packet, packet.size, target, port))
-        } catch (_: Throwable) {}
+            consecutiveSendErrors.set(0)
+        } catch (_: Throwable) {
+            consecutiveSendErrors.incrementAndGet()
+        }
     }
 
     private fun discoverBroadcastTargets(): List<InetAddress> {

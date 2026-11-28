@@ -11,6 +11,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjectionManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -42,6 +46,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 
 data class IntercomState(
     val active: Boolean = false,
@@ -65,7 +71,7 @@ data class IntercomState(
     val audioRoute: AudioRoute = AudioRoute.SPEAKER,
     val preferBluetooth: Boolean = true,
     val audioCuesEnabled: Boolean = true,
-    val musicVolume: Float = 0.85f,
+    val musicVolume: Float = 1.0f,
     val appAudioSharing: Boolean = false,
     val appAudioActiveSignal: Boolean = false,
     val remoteMusicPlaying: Boolean = false,
@@ -77,9 +83,19 @@ class IntercomService : Service() {
     private lateinit var prefs: RideComPrefs
     private lateinit var systemAudioSharer: SystemAudioSharer
 
+    private class MusicTxTask(val pcm: ShortArray?, val coalesceDuringVoice: Boolean)
+
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var wifiNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile
+    private var activeWifiNetwork: Network? = null
+
+    private val musicTxQueue = ArrayBlockingQueue<MusicTxTask>(4)
+    private var musicTxThread: Thread? = null
+    @Volatile
+    private var musicTxRunning = false
 
     private var audioEngine: AudioEngine? = null
     private var udpClient: UdpIntercomClient? = null
@@ -258,6 +274,32 @@ class IntercomService : Service() {
 
             val client = UdpIntercomClient(localName = deviceName)
             udpClient = client
+            activeWifiNetwork?.let { client.bindToNetwork(it) }
+
+            musicTxQueue.clear()
+            musicTxRunning = true
+            musicTxThread = Thread({
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
+                while (musicTxRunning) {
+                    val task = try {
+                        musicTxQueue.poll(100, TimeUnit.MILLISECONDS)
+                    } catch (_: InterruptedException) {
+                        break
+                    } ?: continue
+                    val pcm = task.pcm
+                    if (pcm != null) {
+                        val encodedMusic = mCodec.encode(pcm)
+                        if (encodedMusic.isNotEmpty()) {
+                            client.sendMusic(encodedMusic, 0, coalesceDuringVoice = task.coalesceDuringVoice)
+                        }
+                    } else {
+                        val encodedEnd = mCodec.encode(silenceFrame)
+                        if (encodedEnd.isNotEmpty()) {
+                            client.sendMusic(encodedEnd, RideComProtocol.FLAG_TALKSPURT_END, coalesceDuringVoice = false)
+                        }
+                    }
+                }
+            }, "RideCom-MusicTx").apply { start() }
 
             val gatewayHint = PeerDiscovery.getDefaultGatewayIp(this)
             client.start(
@@ -392,23 +434,22 @@ class IntercomService : Service() {
                         if (voicePreRollCount < 3) voicePreRollCount++
                     }
 
-                    // 4. Transmit Music Stream (PacketType.MUSIC) on dedicated 48kHz->16kHz music codec
-                    val localSpeakingForDuck = shouldTxVoice && filteredDb >= maxOf(floorDb + 3f, -45f)
-                    val sysAudioFrame = systemAudioSharer.nextFrame(
-                        speechActive = localSpeakingForDuck || remoteSpeaking,
-                        nowMs = nowMs
-                    )
+                    // 4. Queue Music Stream (PacketType.MUSIC) onto dedicated off-voice TX thread
+                    // Never block voice txWorkerThread with music Opus encoding, and never double-duck TX.
+                    val sysAudioFrame = systemAudioSharer.nextFrame(nowMs = nowMs)
                     if (sysAudioFrame != null) {
                         wasTransmittingMusic = true
-                        val encodedMusic = mCodec.encode(sysAudioFrame)
-                        if (encodedMusic.isNotEmpty()) {
-                            client.sendMusic(encodedMusic, 0, coalesceDuringVoice = shouldTxVoice)
+                        val task = MusicTxTask(sysAudioFrame, shouldTxVoice)
+                        if (!musicTxQueue.offer(task)) {
+                            musicTxQueue.poll()
+                            musicTxQueue.offer(task)
                         }
                     } else if (wasTransmittingMusic) {
                         wasTransmittingMusic = false
-                        val encodedEnd = mCodec.encode(silenceFrame)
-                        if (encodedEnd.isNotEmpty()) {
-                            client.sendMusic(encodedEnd, RideComProtocol.FLAG_TALKSPURT_END, coalesceDuringVoice = false)
+                        val task = MusicTxTask(null, false)
+                        if (!musicTxQueue.offer(task)) {
+                            musicTxQueue.poll()
+                            musicTxQueue.offer(task)
                         }
                     }
 
@@ -560,7 +601,7 @@ class IntercomService : Service() {
                     wasPlayingRemoteMusic = hasRemoteMusic
 
                     if (hasRemoteMusic) {
-                        val targetDuck = if (hasRemoteVoice) 0.30f else 1.0f
+                        val targetDuck = if (hasRemoteVoice || wasTransmittingVoice) 0.38f else 1.0f
                         val alpha = if (targetDuck < rxMusicDuckGain) 0.35f else 0.06f
                         rxMusicDuckGain += (targetDuck - rxMusicDuckGain) * alpha
                         if (rxMusicDuckGain < 0.99f) {
@@ -611,6 +652,11 @@ class IntercomService : Service() {
     }
 
     private fun stopIntercom() {
+        musicTxRunning = false
+        musicTxThread?.interrupt()
+        try { musicTxThread?.join(200) } catch (_: Throwable) {}
+        musicTxThread = null
+        musicTxQueue.clear()
         systemAudioSharer.stop()
         cueMixer.clear()
         voxGate.reset()
@@ -697,7 +743,7 @@ class IntercomService : Service() {
     }
 
     fun setMusicVolume(vol: Float) {
-        val clamped = vol.coerceIn(0.05f, 1.50f)
+        val clamped = vol.coerceIn(0.05f, 2.00f)
         systemAudioSharer.volume = clamped
         prefs.musicVolume = clamped
         _state.update { it.copy(musicVolume = clamped) }
@@ -768,25 +814,65 @@ class IntercomService : Service() {
     private fun acquireLocks() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RideCom::IntercomWakeLock")
-            .apply { acquire() }
+            .apply {
+                setReferenceCounted(false)
+                acquire()
+            }
 
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-        } else {
-            WifiManager.WIFI_MODE_FULL_HIGH_PERF
-        }
-        wifiLock = wm.createWifiLock(mode, "RideCom::LowLatencyWifiLock")
-            .apply { acquire() }
+        // Always use WIFI_MODE_FULL_HIGH_PERF: Android 10+ disables LOW_LATENCY the instant the screen turns off.
+        wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "RideCom::HotspotKeepAliveWifiLock")
+            .apply {
+                setReferenceCounted(false)
+                acquire()
+            }
         try {
             multicastLock = wm.createMulticastLock("RideCom::IntercomBroadcastLock").apply {
                 setReferenceCounted(false)
                 acquire()
             }
         } catch (_: Throwable) {}
+
+        // Hold an active Wi-Fi NetworkRequest and bind intercom UDP traffic to Wi-Fi so screen-off Doze
+        // or Cellular Data (4G/5G) never hijacks or sleeps the iPhone Personal Hotspot link.
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            activeWifiNetwork = cm.allNetworks.firstOrNull { net ->
+                cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            }
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    activeWifiNetwork = network
+                    udpClient?.bindToNetwork(network)
+                    val gw = PeerDiscovery.getDefaultGatewayIp(this@IntercomService)
+                    if (!gw.isNullOrBlank()) udpClient?.updateGatewayHint(gw)
+                }
+
+                override fun onLost(network: Network) {
+                    if (activeWifiNetwork == network) {
+                        activeWifiNetwork = null
+                        udpClient?.bindToNetwork(null)
+                    }
+                }
+            }
+            wifiNetworkCallback = cb
+            cm.requestNetwork(req, cb)
+        } catch (_: Throwable) {}
     }
 
     private fun releaseLocks() {
+        wifiNetworkCallback?.let { cb ->
+            try {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                cm.unregisterNetworkCallback(cb)
+            } catch (_: Throwable) {}
+        }
+        wifiNetworkCallback = null
+        activeWifiNetwork = null
         try { if (multicastLock?.isHeld == true) multicastLock?.release() } catch (_: Throwable) {}
         try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Throwable) {}
         try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (_: Throwable) {}

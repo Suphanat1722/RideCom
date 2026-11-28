@@ -344,6 +344,7 @@ internal sealed class JitterWaveProvider : IWaveProvider
     private readonly OpusDecoder _voiceDecoder;
     private readonly OpusDecoder _musicDecoder;
     private readonly object _decodeLock;
+    private readonly Func<bool>? _isLocalVoiceOpen;
     private readonly short[] _voiceScratch = new short[RideComProtocol.FrameSamples];
     private readonly short[] _musicScratch = new short[RideComProtocol.FrameSamples];
     private readonly byte[] _frameBytes = new byte[RideComProtocol.FrameBytes];
@@ -361,13 +362,15 @@ internal sealed class JitterWaveProvider : IWaveProvider
         PcJitterBuffer musicBuffer,
         OpusDecoder voiceDecoder,
         OpusDecoder musicDecoder,
-        object decodeLock)
+        object decodeLock,
+        Func<bool>? isLocalVoiceOpen = null)
     {
         _voiceBuffer = voiceBuffer;
         _musicBuffer = musicBuffer;
         _voiceDecoder = voiceDecoder;
         _musicDecoder = musicDecoder;
         _decodeLock = decodeLock;
+        _isLocalVoiceOpen = isLocalVoiceOpen;
     }
 
     public int Read(byte[] buffer, int offset, int count)
@@ -418,7 +421,8 @@ internal sealed class JitterWaveProvider : IWaveProvider
 
         if (hasMusic)
         {
-            float targetDuck = hasVoice ? 0.30f : 1.0f;
+            bool localVoice = _isLocalVoiceOpen?.Invoke() == true;
+            float targetDuck = (hasVoice || localVoice) ? 0.38f : 1.0f;
             float alpha = targetDuck < _musicDuckGain ? 0.35f : 0.06f;
             _musicDuckGain += (targetDuck - _musicDuckGain) * alpha;
 
@@ -656,7 +660,7 @@ public sealed class RideComEngine : IDisposable
             var waveFormat = new WaveFormat(RideComProtocol.SampleRate, 16, RideComProtocol.Channels);
             if (outputDeviceIndex >= 0 && outputDeviceIndex < WaveOut.DeviceCount)
             {
-                _waveProvider = new JitterWaveProvider(_voiceBuffer, _musicBuffer, _voiceDecoder, _musicDecoder, _decodeLock)
+                _waveProvider = new JitterWaveProvider(_voiceBuffer, _musicBuffer, _voiceDecoder, _musicDecoder, _decodeLock, () => _lastVoxOpen)
                 {
                     Volume = Math.Clamp(outputVolume, 0f, 1f)
                 };
@@ -986,7 +990,7 @@ public sealed class RideComEngine : IDisposable
                 bool accepted;
                 lock (_peerLock)
                 {
-                    bool alive = _lockedSenderId.HasValue && _lastPeerRxMs > 0 && (nowMs - _lastPeerRxMs) < 3500;
+                    bool alive = _lockedSenderId.HasValue && _lastPeerRxMs > 0 && (nowMs - _lastPeerRxMs) < 8000;
                     if (alive)
                     {
                         if (senderId != _lockedSenderId!.Value)
@@ -1115,7 +1119,7 @@ public sealed class RideComEngine : IDisposable
                 lock (_peerLock)
                 {
                     target = _peerEndpoint;
-                    alive = _lastPeerRxMs > 0 && (_clock.ElapsedMilliseconds - _lastPeerRxMs) < 3500;
+                    alive = _lastPeerRxMs > 0 && (_clock.ElapsedMilliseconds - _lastPeerRxMs) < 8000;
                 }
 
                 if (!alive)
@@ -1229,7 +1233,7 @@ public sealed class RideComEngine : IDisposable
         long now = _clock.ElapsedMilliseconds;
         lock (_peerLock)
         {
-            alive = Active && _lastPeerRxMs > 0 && (now - _lastPeerRxMs) < 3500;
+            alive = Active && _lastPeerRxMs > 0 && (now - _lastPeerRxMs) < 8000;
             musicAlive = alive && _lastMusicRxMs > 0 && (now - _lastMusicRxMs) < 750;
             peerIp = _peerEndpoint?.Address.ToString() ?? "";
         }

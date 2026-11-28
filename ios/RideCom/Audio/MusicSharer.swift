@@ -1,8 +1,53 @@
 import AVFoundation
 import Foundation
 
+private struct MusicBiquad {
+    var b0: Double = 1.0, b1: Double = 0.0, b2: Double = 0.0
+    var a1: Double = 0.0, a2: Double = 0.0
+    var z1: Double = 0.0, z2: Double = 0.0
+
+    mutating func reset() {
+        z1 = 0.0
+        z2 = 0.0
+    }
+
+    mutating func setHighPass(fs: Double, fc: Double, q: Double) {
+        let w0 = 2.0 * Double.pi * fc / fs
+        let cosw = cos(w0)
+        let alpha = sin(w0) / (2.0 * q)
+        let a0 = 1.0 + alpha
+        b0 = ((1.0 + cosw) * 0.5) / a0
+        b1 = (-(1.0 + cosw)) / a0
+        b2 = ((1.0 + cosw) * 0.5) / a0
+        a1 = (-2.0 * cosw) / a0
+        a2 = (1.0 - alpha) / a0
+    }
+
+    mutating func setPeakingEq(fs: Double, fc: Double, q: Double, gainDb: Double) {
+        let a = pow(10.0, gainDb / 40.0)
+        let w0 = 2.0 * Double.pi * fc / fs
+        let cosw = cos(w0)
+        let alpha = sin(w0) / (2.0 * q)
+        let a0 = 1.0 + alpha / a
+        b0 = (1.0 + alpha * a) / a0
+        b1 = (-2.0 * cosw) / a0
+        b2 = (1.0 - alpha * a) / a0
+        a1 = (-2.0 * cosw) / a0
+        a2 = (1.0 - alpha / a) / a0
+    }
+
+    @inline(__always)
+    mutating func process(_ x: Float) -> Float {
+        let input = Double(x)
+        let out = b0 * input + z1
+        z1 = b1 * input - a1 * out + z2
+        z2 = b2 * input - a2 * out
+        return Float(out)
+    }
+}
+
 /// Decodes local audio files (MP3, M4A, WAV, AAC) into 16kHz Mono Float32 20ms frames
-/// using native AVAudioFile + AVAudioConverter, with smooth Auto Voice Ducking.
+/// using native AVAudioFile + AVAudioConverter, with 3-stage helmet clarity EQ & slow-RMS Auto-Leveler.
 final class MusicSharer {
     private let lock = NSLock()
     private let canonicalFormat: AVAudioFormat
@@ -10,21 +55,26 @@ final class MusicSharer {
     private var audioFile: AVAudioFile?
     private var converter: AVAudioConverter?
     private var accumulator: [Float] = []
-    private var currentDuckGain: Float = 1.0
-    private var lastSpeechMs: Double = 0.0
-    private var prevSample16k: Float = 0.0
+    private var subHpf = MusicBiquad()
+    private var deMudEq = MusicBiquad()
+    private var presenceEq = MusicBiquad()
+    private var smoothedRms: Float = 0.08
+    private var autoMakeupGain: Float = 1.0
     private var securityScopedUrl: URL?
 
     private(set) var isLoaded: Bool = false
     private(set) var isPlaying: Bool = false
     private(set) var trackTitle: String = ""
-    var volume: Float = 0.85
+    var volume: Float = 1.0
 
     init() {
         self.canonicalFormat = AVAudioFormat(
             standardFormatWithSampleRate: RideComProtocol.sampleRate,
             channels: RideComProtocol.channels
         )!
+        subHpf.setHighPass(fs: 16000.0, fc: 95.0, q: 0.70710678)
+        deMudEq.setPeakingEq(fs: 16000.0, fc: 270.0, q: 0.90, gainDb: -2.5)
+        presenceEq.setPeakingEq(fs: 16000.0, fc: 3800.0, q: 0.75, gainDb: 4.5)
     }
 
     func loadAndPlay(url: URL, customTitle: String? = nil) throws {
@@ -50,8 +100,11 @@ final class MusicSharer {
         trackTitle = (customTitle?.isEmpty == false) ? customTitle! : fallbackTitle
         isLoaded = true
         isPlaying = true
-        currentDuckGain = 1.0
-        prevSample16k = 0.0
+        subHpf.reset()
+        deMudEq.reset()
+        presenceEq.reset()
+        smoothedRms = 0.08
+        autoMakeupGain = 1.0
         lock.unlock()
     }
 
@@ -71,7 +124,11 @@ final class MusicSharer {
         isLoaded = false
         isPlaying = false
         trackTitle = ""
-        currentDuckGain = 1.0
+        subHpf.reset()
+        deMudEq.reset()
+        presenceEq.reset()
+        smoothedRms = 0.08
+        autoMakeupGain = 1.0
         let url = securityScopedUrl
         securityScopedUrl = nil
         lock.unlock()
@@ -79,8 +136,9 @@ final class MusicSharer {
         url?.stopAccessingSecurityScopedResource()
     }
 
-    /// Pulls the next 20ms music frame scaled by volume + smooth auto-ducking.
-    func nextFrame(voiceActive: Bool) -> [Float]? {
+    /// Pulls the next 20ms music frame shaped with clarity EQ + slow-RMS Auto-Leveler.
+    /// Never pre-ducked so partner receives full music level while receiver/local playback duck cleanly.
+    func nextFrame() -> [Float]? {
         lock.lock()
         defer { lock.unlock() }
 
@@ -127,42 +185,52 @@ final class MusicSharer {
 
         guard accumulator.count >= frameLen else { return nil }
 
-        let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
-        if voiceActive {
-            lastSpeechMs = nowMs
-        }
-        let shouldDuck = (nowMs - lastSpeechMs) <= 650.0
-        let targetDuck: Float = shouldDuck ? 0.25 : 1.0
-        let alpha: Float = targetDuck < currentDuckGain ? 0.35 : 0.06
-        currentDuckGain += (targetDuck - currentDuckGain) * alpha
-
-        let gain = min(max(volume, 0.05), 1.50) * currentDuckGain
-        var out = [Float](repeating: 0, count: frameLen)
-        var prev = prevSample16k
+        var eqOut = [Float](repeating: 0, count: frameLen)
+        var sumSq: Double = 0.0
         for i in 0..<frameLen {
-            let s = accumulator[i]
-            // High-shelf treble presence enhancer (+3.2dB above 3.8kHz @ 16kHz)
-            let highDiff = s - prev
-            prev = s
-            let crisp = (s + 0.28 * highDiff) * gain
-            out[i] = Self.softLimit(crisp)
+            var s = subHpf.process(accumulator[i])
+            s = deMudEq.process(s)
+            s = presenceEq.process(s)
+            eqOut[i] = s
+            sumSq += Double(s) * Double(s)
         }
-        prevSample16k = prev
         accumulator.removeFirst(frameLen)
-        return out
+
+        let frameRms = Float(sqrt(sumSq / Double(frameLen)))
+        if frameRms > 0.004 {
+            smoothedRms = 0.90 * smoothedRms + 0.10 * frameRms
+            let desiredMakeup = min(max(0.135 / max(smoothedRms, 0.015), 0.85), 4.0)
+            let alpha: Float = (desiredMakeup < autoMakeupGain) ? 0.25 : 0.02
+            autoMakeupGain += (desiredMakeup - autoMakeupGain) * alpha
+        }
+
+        let gain = min(max(volume, 0.05), 2.00) * autoMakeupGain
+        for i in 0..<frameLen {
+            eqOut[i] = Self.softLimitMusic(eqOut[i] * gain)
+        }
+        return eqOut
+    }
+
+    @inline(__always)
+    static func softLimitMusic(_ x: Float) -> Float {
+        let absX = abs(x)
+        if absX <= 0.52 { return x }
+        let sign: Float = x >= 0 ? 1.0 : -1.0
+        let excess = (absX - 0.52) / 0.16
+        return sign * (0.52 + 0.16 * tanh(excess))
     }
 
     @inline(__always)
     static func softLimit(_ x: Float) -> Float {
         let clamped: Float
-        if x > 0.855 {
-            clamped = 0.855 + (x - 0.855) * 0.25
-        } else if x < -0.855 {
-            clamped = -0.855 + (x + 0.855) * 0.25
+        if x > 0.72 {
+            clamped = 0.72 + (x - 0.72) * 0.25
+        } else if x < -0.72 {
+            clamped = -0.72 + (x + 0.72) * 0.25
         } else {
             clamped = x
         }
-        return max(-1.0, min(1.0, clamped))
+        return max(-0.85, min(0.85, clamped))
     }
 
     static func mix(_ music: [Float], into buffer: AVAudioPCMBuffer) {

@@ -291,7 +291,7 @@ private fun LobbyScreen(
                             shape = RoundedCornerShape(6.dp)
                         ) {
                             Text(
-                                text = "HUD v1.2.3",
+                                text = "HUD v1.2.5",
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.ExtraBold,
                                 color = NeonCyan,
@@ -1120,7 +1120,7 @@ private fun ActiveCallScreen(
                         Slider(
                             value = state.musicVolume,
                             onValueChange = { IntercomService.instance?.setMusicVolume(it) },
-                            valueRange = 0.10f..1.50f,
+                            valueRange = 0.10f..2.00f,
                             colors = SliderDefaults.colors(
                                 thumbColor = NeonCyan,
                                 activeTrackColor = NeonCyan,

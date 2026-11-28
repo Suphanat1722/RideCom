@@ -1,5 +1,6 @@
 package com.ridecom.protocol
 
+import com.ridecom.audio.SystemAudioSharer
 import com.ridecom.audio.VoxGate
 import com.ridecom.audio.WindMode
 import com.ridecom.network.PeerSessionFilter
@@ -304,5 +305,25 @@ class RideComProtocolTest {
             assertArrayEquals(frames[i], (res as PopResult.Frame).payload)
         }
         assertEquals(0L, jb.totalLost)
+    }
+
+    @Test
+    fun peerSessionFilterHoldsAcrossScreenOffSilenceAndExpiresAfterTimeout() {
+        val filter = PeerSessionFilter(localSenderId = 100)
+        assertTrue(filter.shouldAccept("172.20.10.1", 200, PacketType.HELLO, "iPhone", 1000L))
+        // Still alive after 6,000 ms of quiet riding (8,000 ms Hotspot screen-off timeout)
+        assertTrue(filter.isSessionAlive(7000L))
+        assertFalse(filter.shouldAccept("172.20.10.5", 300, PacketType.HELLO, "Intruder", 7000L))
+        // Expires cleanly after > 8,000 ms without any packet
+        assertFalse(filter.isSessionAlive(9500L))
+    }
+
+    @Test
+    fun systemAudioSoftLimiterPreventsClippingAboveKnee() {
+        assertEquals(12000.toShort(), SystemAudioSharer.softLimitPcm16(12000))
+        val limited = SystemAudioSharer.softLimitPcm16(60000).toInt()
+        assertTrue("Expected ceiling <= 22200 but got $limited", limited in 21000..22200)
+        val negLimited = SystemAudioSharer.softLimitPcm16(-60000).toInt()
+        assertTrue("Expected floor >= -22200 but got $negLimited", negLimited in -22200..-21000)
     }
 }

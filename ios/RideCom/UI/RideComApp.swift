@@ -105,7 +105,7 @@ private struct LobbyView: View {
                                 .font(.system(size: 21, weight: .black))
                                 .tracking(1)
                                 .foregroundColor(.white)
-                            Text("HUD v1.2.3")
+                            Text("HUD v1.2.5")
                                 .font(.system(size: 10, weight: .heavy))
                                 .foregroundColor(Theme.cyan)
                                 .padding(.horizontal, 6)
@@ -695,7 +695,7 @@ private struct ActiveCallView: View {
                             Text("Mix \(Int(controller.musicVolume * 100))%")
                                 .font(.caption2.bold())
                                 .foregroundColor(Theme.cyan)
-                            Slider(value: $controller.musicVolume, in: 0.10 ... 1.50)
+                            Slider(value: $controller.musicVolume, in: 0.10 ... 2.00)
                                 .tint(Theme.cyan)
                         }
                     }
