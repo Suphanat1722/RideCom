@@ -541,7 +541,7 @@ final class WindDsp {
             } else {
                 maxBinGain = nsMin * 1.5
             }
-            gain = min(max(gain, activeMinGain: actMin), maxBinGain)
+            gain = min(max(gain, actMin), maxBinGain)
 
             let alpha: Float = (gain > prevGain[k]) ? 0.55 : 0.25
             gain = (1.0 - alpha) * prevGain[k] + alpha * gain
@@ -567,11 +567,6 @@ final class WindDsp {
                 outAvail += 1
             }
         }
-    }
-
-    @inline(__always)
-    private func max(_ a: Float, activeMinGain b: Float) -> Float {
-        Swift.max(a, b)
     }
 
     private func fftRadix2(inverse: Bool) {
