@@ -10,7 +10,7 @@ enum WindMode: Int, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .off: return "Off (City / Raw)"
+        case .off: return "Off (City / Mild)"
         case .cruise: return "Cruise (~60 km/h)"
         case .highway: return "Highway (100+ km/h)"
         }
@@ -82,13 +82,8 @@ private struct BiquadFilter {
     }
 }
 
-/// Motorcycle Wind-Noise Killer DSP @ 16 kHz Mono (20ms = 320 samples/frame).
-/// Exact Swift equivalent of native C++ `MotorcycleWindDsp` (`wind_dsp.h`):
-///  1. 4th-order Butterworth HPF (-24 dB/oct) removes <240-310Hz wind rumble BEFORE NR.
-///  2. 256-pt STFT Overlap-Add Wiener Spectral Denoiser with guaranteed minimum gain floor
-///     (-12dB Cruise / -18dB Highway) + temporal gain smoothing (zero musical artifacts).
-///  3. Highway vocal presence boost (+3.5dB @ 1600Hz) + 4.2kHz wind-whistle LPF.
-///  4. Dynamic speech-band (300-3400Hz) noise-floor tracker for Adaptive SNR VOX.
+/// Speech-Transparent Motorcycle Wind & Traffic Noise Suppressor @ 16 kHz Mono (20ms = 320 samples/frame).
+/// Exact Swift equivalent of native C++ `MotorcycleWindDsp` (`wind_dsp.h`).
 final class WindDsp {
     private static let sampleRate: Double = 16000.0
     private static let fftSize: Int = 256
@@ -96,7 +91,7 @@ final class WindDsp {
     private static let hopSize: Int = 128
 
     private let lock = NSLock()
-    private var mode: WindMode = .off
+    private var mode: WindMode = .cruise
     private var hpf1 = BiquadFilter()
     private var hpf2 = BiquadFilter()
     private var lpf = BiquadFilter()
@@ -113,15 +108,36 @@ final class WindDsp {
     private var outRead: Int = 0
     private var outWrite: Int = 0
 
-    private var noisePsd = [Float](repeating: 1e-6, count: 129)
-    private var prevGain = [Float](repeating: 1.0, count: 129)
+    private var noisePsd = [Float](repeating: 1e-4, count: 129)
+    private var smoothPsd = [Float](repeating: 1e-4, count: 129)
+    private var subMinPsd = [[Float]](repeating: [Float](repeating: 1e-3, count: 129), count: 4)
+    private var prevGain = [Float](repeating: 0.35, count: 129)
     private var fftRe = [Float](repeating: 0, count: 256)
     private var fftIm = [Float](repeating: 0, count: 256)
+
+    private var subIdx: Int = 0
+    private var subCounter: Int = 0
     private var initHops: Int = 0
-    private var hopSpeechDetected: Bool = false
+    private var speechHoldHops: Int = 0
+    private var floorInitialized: Bool = false
+    private var currentPitchCorr: Float = 0.0
+    private var maxHopSnr: Float = 0.0
+    private var maxHiToLow: Float = 0.0
+    private var maxSmoothPeaks: Int = 0
+    private var lastSubToFiltRatio: Float = 1.0
+    private var currentMacroSnrDb: Float = 0.0
+    private var currentInputBandDb: Float = -90.0
+    private var currentSignalPresent: Bool = false
+    private var smoothedSpeechConf: Float = 0.0
+    private var bandMeanDb = [Float](repeating: -50.0, count: 4)
+    private var bandAccumDb: Float = 0.0
+    private var bandMinIdx: Int = 0
+    private var bandMinCount: Int = 0
+    private var smoothedOutGain: Float = 1.0
 
     private(set) var lastFilteredDb: Float = -90.0
-    private(set) var lastNoiseFloorDb: Float = -58.0
+    private(set) var lastNoiseFloorDb: Float = -50.0
+    private(set) var lastSpeechConfidence: Float = 0.0
 
     init(initialMode: WindMode = .cruise) {
         for i in 0..<Self.fftSize {
@@ -159,32 +175,93 @@ final class WindDsp {
         let count = Int(buffer.frameLength)
         guard count > 0 else { return }
 
-        if mode == .off {
-            var sumSq: Double = 0.0
-            for i in 0..<count {
-                let v = Double(pcm[i])
-                sumSq += v * v
-            }
-            let rms = sqrt(sumSq / Double(count))
-            lastFilteredDb = rms > 1e-6 ? Float(20.0 * log10(rms)) : -90.0
-            lastNoiseFloorDb = min(max(min(lastNoiseFloorDb + 0.02, lastFilteredDb), -75.0), -34.0)
-            return
+        var offset = 0
+        while offset < count {
+            let chunk = min(320, count - offset)
+            processChunkUnlocked(pcm.advanced(by: offset), count: chunk)
+            offset += 320
+        }
+    }
+
+    private static func computeUpperFormantPitch(_ x: [Float], count n: Int) -> Float {
+        guard n >= 180 else { return 0.0 }
+        var pre = [Float](repeating: 0, count: n)
+        pre[0] = x[0]
+        for i in 1..<n {
+            pre[i] = x[i] - 0.97 * x[i - 1]
         }
 
-        let n = min(count, 320)
-        var frameHasSpeech = false
-        for i in 0..<n {
-            var x = pcm[i]
-            x = hpf2.process(hpf1.process(x))
-            x = presence.process(x)
-            if mode == .highway {
-                x = lpf.process(x)
+        let decLen = n / 2
+        var d = [Float](repeating: 0, count: decLen)
+        var e0: Double = 0.0
+        for i in 0..<decLen {
+            let v = 0.5 * (pre[i * 2] + pre[i * 2 + 1])
+            d[i] = v
+            e0 += Double(v) * Double(v)
+        }
+        guard e0 >= 1e-8 else { return 0.0 }
+
+        var bestCorr: Float = 0.0
+        let maxLag = min(72, decLen - 16)
+        if maxLag >= 22 {
+            for lag in 22...maxLag {
+                var sum: Double = 0.0
+                var e1: Double = 0.0
+                var e2: Double = 0.0
+                let len = decLen - lag
+                for i in 0..<len {
+                    let a = Double(d[i])
+                    let b = Double(d[i + lag])
+                    sum += a * b
+                    e1 += a * a
+                    e2 += b * b
+                }
+                let denom = sqrt(e1 * e2)
+                if denom > 1e-9 {
+                    let c = Float(sum / denom)
+                    if c > bestCorr { bestCorr = c }
+                }
             }
-            inRing[Self.hopSize + inFill] = x
+        }
+        return bestCorr
+    }
+
+    private func processChunkUnlocked(_ pcm: UnsafeMutablePointer<Float>, count n: Int) {
+        var filtered = [Float](repeating: 0, count: n)
+        var rawSq: Double = 0.0
+        var filtSq: Double = 0.0
+
+        for i in 0..<n {
+            let raw = pcm[i]
+            rawSq += Double(raw) * Double(raw)
+            var x = hpf1.process(raw)
+            if mode != .off {
+                x = hpf2.process(x)
+                x = presence.process(x)
+            }
+            x = lpf.process(x)
+            filtered[i] = x
+            filtSq += Double(x) * Double(x)
+        }
+
+        let inputBandDb: Float = (filtSq / Double(n)) > 1e-12
+            ? Float(10.0 * log10(filtSq / Double(n)))
+            : -90.0
+        currentSignalPresent = (inputBandDb > -75.0)
+        currentInputBandDb = inputBandDb
+        lastSubToFiltRatio = Float(rawSq / Swift.max(filtSq, 1e-12))
+        currentMacroSnrDb = floorInitialized ? (inputBandDb - lastNoiseFloorDb) : 0.0
+
+        currentPitchCorr = Self.computeUpperFormantPitch(filtered, count: n)
+        maxHopSnr = 0.0
+        maxHiToLow = 0.0
+        maxSmoothPeaks = 0
+
+        for i in 0..<n {
+            inRing[Self.hopSize + inFill] = filtered[i]
             inFill += 1
             if inFill == Self.hopSize {
                 processStftHopUnlocked()
-                if hopSpeechDetected { frameHasSpeech = true }
                 for j in 0..<Self.hopSize {
                     inRing[j] = inRing[j + Self.hopSize]
                 }
@@ -192,35 +269,92 @@ final class WindDsp {
             }
         }
 
-        var sumSq: Double = 0.0
-        let makeupGain: Float = frameHasSpeech ? 1.35 : 1.05
+        let closedVowelChunk = (currentInputBandDb >= -25.5 &&
+                                lastSubToFiltRatio < 2.4 &&
+                                currentMacroSnrDb >= 12.0 &&
+                                currentPitchCorr >= 0.52 &&
+                                maxSmoothPeaks >= 2 &&
+                                maxHopSnr >= 5.5)
+        let pitchScore = min(max((currentPitchCorr - 0.41) / 0.26, 0.0), 1.0)
+        let peakScore = min(max((Float(maxSmoothPeaks) - 1.0) / 2.5, 0.0), 1.0)
+        let snrScore = min(max((maxHopSnr - 2.0) / 3.5, 0.0), 1.0)
+        var tiltScore = min(max((maxHiToLow - 0.14) / 0.32, 0.0), 1.0)
+        if closedVowelChunk {
+            tiltScore = max(tiltScore, 0.78)
+        }
+        var rawConf = pitchScore * tiltScore * (0.50 * peakScore + 0.50 * snrScore)
+        if (currentPitchCorr >= 0.55 && maxSmoothPeaks >= 2 && maxHopSnr >= 3.0 && maxHiToLow >= 0.22) ||
+            closedVowelChunk {
+            rawConf = max(rawConf, 0.78)
+        }
+        rawConf = min(max(rawConf, 0.0), 1.0)
+        let confAlpha: Float = (rawConf > smoothedSpeechConf) ? 0.80 : 0.65
+        smoothedSpeechConf += (rawConf - smoothedSpeechConf) * confAlpha
+        var speechConf = smoothedSpeechConf
+        let isSpeech = (speechConf >= 0.44) || (speechHoldHops > 0)
+
+        let targetGain: Float = isSpeech ? 1.0 : 0.18
+        let gainAlpha: Float = (targetGain > smoothedOutGain) ? 0.065 : 0.008
+
         for i in 0..<n {
+            smoothedOutGain += (targetGain - smoothedOutGain) * gainAlpha
             var y: Float = 0.0
             if outAvail > 0 {
-                y = outRing[outRead] * makeupGain
+                y = outRing[outRead] * smoothedOutGain
                 outRead = (outRead + 1) % outRing.count
                 outAvail -= 1
             }
+
+            // Ear-comfort soft limiter: transparent up to -5.2 dBFS (0.55), smooth ceiling at -3.1 dBFS (0.70)
             let absY = abs(y)
-            if absY > 0.82 {
+            if absY > 0.55 {
                 let sign: Float = y >= 0 ? 1.0 : -1.0
-                let excess = (absY - 0.82) / 0.17
-                y = sign * (0.82 + 0.17 * tanh(excess))
+                let excess = (absY - 0.55) / 0.15
+                y = sign * (0.55 + 0.15 * tanh(excess))
             }
-            sumSq += Double(y) * Double(y)
             pcm[i] = max(-1.0, min(1.0, y))
         }
 
-        let rms = sqrt(sumSq / Double(n))
-        let frameDb: Float = rms > 1e-6 ? Float(20.0 * log10(rms)) : -90.0
-
-        if frameDb < lastNoiseFloorDb {
-            lastNoiseFloorDb = lastNoiseFloorDb * 0.88 + frameDb * 0.12
-        } else if !frameHasSpeech {
-            lastNoiseFloorDb = lastNoiseFloorDb * 0.97 + frameDb * 0.03
+        // 4 x 500ms subwindow mean minimum + slew-limited wind floor tracking
+        if currentSignalPresent {
+            if !floorInitialized {
+                lastNoiseFloorDb = min(max(inputBandDb, -68.0), -14.0)
+                for b in 0..<4 { bandMeanDb[b] = lastNoiseFloorDb }
+                bandMinIdx = 0
+                bandMinCount = 0
+                bandAccumDb = 0.0
+                floorInitialized = true
+            } else {
+                bandAccumDb += inputBandDb
+                bandMinCount += 1
+                if bandMinCount >= 25 {
+                    bandMeanDb[bandMinIdx] = bandAccumDb / Float(bandMinCount)
+                    bandMinIdx = (bandMinIdx + 1) % 4
+                    bandMinCount = 0
+                    bandAccumDb = 0.0
+                    let m01 = min(bandMeanDb[0], bandMeanDb[1])
+                    let m23 = min(bandMeanDb[2], bandMeanDb[3])
+                    let quietestHalfSecDb = min(m01, m23)
+                    if quietestHalfSecDb > lastNoiseFloorDb + 1.0 {
+                        lastNoiseFloorDb = 0.65 * lastNoiseFloorDb + 0.35 * quietestHalfSecDb
+                    }
+                }
+                if inputBandDb < lastNoiseFloorDb {
+                    lastNoiseFloorDb = 0.975 * lastNoiseFloorDb + 0.025 * inputBandDb
+                } else if !isSpeech && speechConf < 0.35 {
+                    let step = min((inputBandDb - lastNoiseFloorDb) * 0.05, 0.14)
+                    lastNoiseFloorDb += step
+                }
+            }
+            lastNoiseFloorDb = min(max(lastNoiseFloorDb, -68.0), -14.0)
         }
-        lastNoiseFloorDb = min(max(lastNoiseFloorDb, -75.0), -40.0)
-        lastFilteredDb = frameHasSpeech ? min(0.0, frameDb + 4.5) : frameDb
+
+        if speechHoldHops > 8 && speechConf < 0.30 {
+            speechConf = 0.30
+        }
+
+        lastFilteredDb = inputBandDb
+        lastSpeechConfidence = speechConf
     }
 
     private func resetUnlocked() {
@@ -235,28 +369,52 @@ final class WindDsp {
         outRead = 0
         outWrite = 64
         outAvail = 64
-        for i in 0..<noisePsd.count {
-            noisePsd[i] = 1e-6
-            prevGain[i] = 1.0
+        for i in 0..<Self.halfBins {
+            noisePsd[i] = 1e-4
+            smoothPsd[i] = 1e-4
+            prevGain[i] = 0.35
+            for s in 0..<4 { subMinPsd[s][i] = 1e-3 }
         }
+        subIdx = 0
+        subCounter = 0
         initHops = 0
-        hopSpeechDetected = false
-        lastNoiseFloorDb = -58.0
+        speechHoldHops = 0
+        floorInitialized = false
+        currentPitchCorr = 0.0
+        maxHopSnr = 0.0
+        maxHiToLow = 0.0
+        maxSmoothPeaks = 0
+        lastSubToFiltRatio = 1.0
+        currentMacroSnrDb = 0.0
+        currentInputBandDb = -90.0
+        currentSignalPresent = false
+        smoothedSpeechConf = 0.0
+        for b in 0..<4 { bandMeanDb[b] = -50.0 }
+        bandAccumDb = 0.0
+        bandMinIdx = 0
+        bandMinCount = 0
+        smoothedOutGain = 1.0
+        lastNoiseFloorDb = -50.0
         lastFilteredDb = -90.0
+        lastSpeechConfidence = 0.0
     }
 
     private func configureFiltersUnlocked() {
         let q1 = 0.541196100146197
         let q2 = 1.3065629648763766
-        if mode == .cruise {
-            hpf1.setHighPass(fs: Self.sampleRate, fc: 230.0, q: q1)
-            hpf2.setHighPass(fs: Self.sampleRate, fc: 230.0, q: q2)
-            presence.setPeakingEq(fs: Self.sampleRate, fc: 1650.0, q: 0.9, gainDb: 2.5)
-        } else if mode == .highway {
-            hpf1.setHighPass(fs: Self.sampleRate, fc: 290.0, q: q1)
-            hpf2.setHighPass(fs: Self.sampleRate, fc: 290.0, q: q2)
-            presence.setPeakingEq(fs: Self.sampleRate, fc: 1650.0, q: 0.9, gainDb: 4.0)
-            lpf.setLowPass(fs: Self.sampleRate, fc: 4400.0, q: 0.70710678)
+        if mode == .off {
+            hpf1.setHighPass(fs: Self.sampleRate, fc: 110.0, q: 0.70710678)
+            lpf.setLowPass(fs: Self.sampleRate, fc: 5800.0, q: 0.70710678)
+        } else if mode == .cruise {
+            hpf1.setHighPass(fs: Self.sampleRate, fc: 215.0, q: q1)
+            hpf2.setHighPass(fs: Self.sampleRate, fc: 215.0, q: q2)
+            presence.setPeakingEq(fs: Self.sampleRate, fc: 3300.0, q: 0.85, gainDb: -2.8)
+            lpf.setLowPass(fs: Self.sampleRate, fc: 4600.0, q: 0.70710678)
+        } else {
+            hpf1.setHighPass(fs: Self.sampleRate, fc: 255.0, q: q1)
+            hpf2.setHighPass(fs: Self.sampleRate, fc: 255.0, q: q2)
+            presence.setPeakingEq(fs: Self.sampleRate, fc: 3200.0, q: 0.85, gainDb: -3.8)
+            lpf.setLowPass(fs: Self.sampleRate, fc: 4200.0, q: 0.70710678)
         }
     }
 
@@ -268,64 +426,124 @@ final class WindDsp {
 
         fftRadix2(inverse: false)
 
-        let minGain: Float = (mode == .highway) ? 0.22 : 0.34
-        let overSub: Float = (mode == .highway) ? 1.45 : 1.05
+        var psdArr = [Float](repeating: 0, count: Self.halfBins)
+        for k in 0..<Self.halfBins {
+            let p = max(fftRe[k] * fftRe[k] + fftIm[k] * fftIm[k], 1e-12)
+            psdArr[k] = p
+            smoothPsd[k] = (initHops == 0) ? p : (0.65 * smoothPsd[k] + 0.35 * p)
+        }
 
-        var speechPower: Float = 0.0
-        var noisePower: Float = 0.0
-        var harmonicPeakBins = 0
-        var maxBinSnr: Float = 0.0
-        for k in 6...42 {
-            let p = fftRe[k] * fftRe[k] + fftIm[k] * fftIm[k]
-            let nPsd = max(noisePsd[k], 1e-8)
-            let binSnr = p / nPsd
-            speechPower += p
-            noisePower += nPsd
-            if binSnr > 2.1 && p > 1e-6 {
-                harmonicPeakBins += 1
+        if currentSignalPresent {
+            subCounter += 1
+            for k in 0..<Self.halfBins {
+                if initHops < 6 {
+                    noisePsd[k] = (initHops == 0) ? psdArr[k] : (0.60 * noisePsd[k] + 0.40 * psdArr[k])
+                    for s in 0..<4 { subMinPsd[s][k] = smoothPsd[k] }
+                } else if smoothPsd[k] < subMinPsd[subIdx][k] {
+                    subMinPsd[subIdx][k] = smoothPsd[k]
+                }
             }
-            if binSnr > maxBinSnr {
-                maxBinSnr = binSnr
+            if subCounter >= 45 {
+                for k in 0..<Self.halfBins {
+                    let min4 = min(min(subMinPsd[0][k], subMinPsd[1][k]), min(subMinPsd[2][k], subMinPsd[3][k]))
+                    noisePsd[k] = max(noisePsd[k] * 0.50 + min4 * 1.45 * 0.50, min4 * 1.25)
+                }
+                subIdx = (subIdx + 1) % 4
+                for k in 0..<Self.halfBins { subMinPsd[subIdx][k] = smoothPsd[k] }
+                subCounter = 0
             }
         }
-        let globalSnr = speechPower / max(noisePower, 1e-8)
-        let likelySpeech = (initHops >= 4) &&
-            (globalSnr > 1.55 || harmonicPeakBins >= 3 || (harmonicPeakBins >= 2 && maxBinSnr > 3.8))
-        hopSpeechDetected = likelySpeech
+
+        var lowWindPow: Float = 0.0
+        var hiSpeechPow: Float = 0.0
+        var hiNoisePow: Float = 0.0
+        for k in 3...8 { lowWindPow += smoothPsd[k] }
+        var smoothPeaks = 0
+        for k in 10...44 {
+            hiSpeechPow += smoothPsd[k]
+            hiNoisePow += noisePsd[k]
+            if k <= 43 && smoothPsd[k] > smoothPsd[k - 1] && smoothPsd[k] > smoothPsd[k + 1] {
+                let valley = 0.5 * (min(smoothPsd[k - 2], smoothPsd[k - 1]) + min(smoothPsd[k + 1], smoothPsd[k + 2]))
+                if smoothPsd[k] > 2.1 * valley && smoothPsd[k] > 2.3 * noisePsd[k] {
+                    smoothPeaks += 1
+                }
+            }
+        }
+        var sibSpeechPow: Float = 0.0
+        var sibNoisePow: Float = 0.0
+        for k in 40...72 {
+            sibSpeechPow += smoothPsd[k]
+            sibNoisePow += noisePsd[k]
+        }
+        let hiSnr = hiSpeechPow / max(hiNoisePow, 1e-10)
+        let hiToLow = hiSpeechPow / max(lowWindPow, 1e-10)
+        let sibSnr = sibSpeechPow / max(sibNoisePow, 1e-10)
+        if hiSnr > maxHopSnr { maxHopSnr = hiSnr }
+        if hiToLow > maxHiToLow { maxHiToLow = hiToLow }
+        if smoothPeaks > maxSmoothPeaks { maxSmoothPeaks = smoothPeaks }
+
+        let closedVowelVoice = (currentInputBandDb >= -25.5 &&
+                                lastSubToFiltRatio < 2.4 &&
+                                currentMacroSnrDb >= 12.0 &&
+                                currentPitchCorr >= 0.52 &&
+                                smoothPeaks >= 2 &&
+                                hiSnr >= 5.5)
+        let reqHiSnr: Float = (lastSubToFiltRatio > 10.0) ? 3.5 : 2.5
+        let rawHopSpeech = (currentSignalPresent && initHops >= 4 &&
+                            ((currentPitchCorr >= 0.46 && smoothPeaks >= 2 &&
+                              hiSnr >= reqHiSnr && hiToLow >= 0.18) ||
+                             closedVowelVoice))
+        if rawHopSpeech {
+            speechHoldHops = 20
+        } else if speechHoldHops > 0 {
+            speechHoldHops -= 1
+        }
+        let inSpeechState = speechHoldHops > 0
+
+        let spMin: Float = (mode == .off) ? 0.35 : ((mode == .highway) ? 0.12 : 0.16)
+        let nsMin: Float = (mode == .off) ? 0.20 : ((mode == .highway) ? 0.025 : 0.04)
+        let spOver: Float = (mode == .off) ? 1.00 : ((mode == .highway) ? 1.60 : 1.30)
+        let nsOver: Float = (mode == .off) ? 1.25 : ((mode == .highway) ? 2.75 : 2.25)
 
         for k in 0..<Self.halfBins {
-            let psd = fftRe[k] * fftRe[k] + fftIm[k] * fftIm[k]
-            let binSnr = psd / max(noisePsd[k], 1e-8)
+            let psd = psdArr[k]
+            let prevBin = psdArr[Swift.max(0, k - 1)]
+            let nextBin = psdArr[min(Self.halfBins - 1, k + 1)]
+            let freqPsd = 0.25 * prevBin + 0.50 * psd + 0.25 * nextBin
+            let binSnr = psd / max(noisePsd[k], 1e-10)
+            let freqSnr = freqPsd / max(noisePsd[k], 1e-10)
 
-            if initHops == 0 {
-                noisePsd[k] = min(max(psd, 1e-7), 1e-2)
-            } else if initHops < 4 {
-                let capped = min(psd, noisePsd[k] * 3.0 + 1e-5)
-                noisePsd[k] = 0.70 * noisePsd[k] + 0.30 * max(capped, 1e-7)
-            } else {
+            if currentSignalPresent && initHops >= 6 {
                 if psd < noisePsd[k] {
                     noisePsd[k] = 0.85 * noisePsd[k] + 0.15 * psd
-                } else if !likelySpeech && binSnr < 1.75 {
-                    noisePsd[k] = 0.965 * noisePsd[k] + 0.035 * psd
-                } else {
-                    noisePsd[k] = 0.998 * noisePsd[k] + 0.002 * psd
+                } else if !inSpeechState && binSnr < 6.0 {
+                    noisePsd[k] = 0.90 * noisePsd[k] + 0.10 * psd
+                } else if inSpeechState && smoothPeaks < 2 && binSnr < 4.5 {
+                    noisePsd[k] = 0.98 * noisePsd[k] + 0.02 * psd
                 }
             }
 
-            var binOverSub: Float = (k <= 4) ? (overSub * 1.5) : overSub
-            if k >= 6 && k <= 46 && binSnr > 1.8 {
-                binOverSub *= 0.65
+            let actMin: Float = inSpeechState ? spMin : nsMin
+            var binOverSub: Float = inSpeechState ? spOver : nsOver
+
+            if !inSpeechState && k <= 8 { binOverSub *= 1.5 }
+            if inSpeechState && k >= 4 && k <= 46 && freqSnr > 2.6 { binOverSub *= 0.48 }
+
+            let cleanEst = max(0.0, freqPsd - binOverSub * noisePsd[k])
+            var gain: Float = (freqPsd > 1e-10) ? sqrt(cleanEst / freqPsd) : actMin
+            let maxBinGain: Float
+            if k < 42 {
+                maxBinGain = 1.0
+            } else if inSpeechState && sibSnr > 2.3 {
+                maxBinGain = 0.88
+            } else if inSpeechState {
+                maxBinGain = Swift.max(0.18, 0.48 - 0.30 * Float(k - 42) / 32.0)
+            } else {
+                maxBinGain = nsMin * 1.5
             }
+            gain = min(max(gain, activeMinGain: actMin), maxBinGain)
 
-            let cleanEst = max(0.0, psd - binOverSub * noisePsd[k])
-            var gain: Float = (psd > 1e-9) ? sqrt(cleanEst / psd) : minGain
-            gain = min(max(gain, minGain), 1.0)
-
-            if likelySpeech && k >= 6 && k <= 44 && binSnr > 2.0 {
-                gain = min(1.25, gain * 1.22)
-            }
-
-            let alpha: Float = (gain > prevGain[k]) ? 0.55 : 0.30
+            let alpha: Float = (gain > prevGain[k]) ? 0.55 : 0.25
             gain = (1.0 - alpha) * prevGain[k] + alpha * gain
             prevGain[k] = gain
 
@@ -336,9 +554,7 @@ final class WindDsp {
                 fftIm[Self.fftSize - k] = -fftIm[k]
             }
         }
-        if initHops < 4 {
-            initHops += 1
-        }
+        if currentSignalPresent && initHops < 6 { initHops += 1 }
 
         fftRadix2(inverse: true)
 
@@ -351,6 +567,11 @@ final class WindDsp {
                 outAvail += 1
             }
         }
+    }
+
+    @inline(__always)
+    private func max(_ a: Float, activeMinGain b: Float) -> Float {
+        Swift.max(a, b)
     }
 
     private func fftRadix2(inverse: Bool) {

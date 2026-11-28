@@ -210,9 +210,9 @@ fun RideComApp(
                         batteryIgnored = isBatteryOptimizationIgnored()
                         peerDiscovery.start(deviceName)
                     },
-                    onConnect = { ip ->
+                    onConnect = { ip, expectedName ->
                         prefs.lastPeerIp = ip
-                        IntercomService.start(context, ip, deviceName)
+                        IntercomService.start(context, ip, deviceName, expectedPeerName = expectedName)
                     },
                     onHostListen = {
                         IntercomService.start(context, null, deviceName)
@@ -237,12 +237,13 @@ private fun LobbyScreen(
     errorMessage: String?,
     onManualIpChange: (String) -> Unit,
     onRefreshIp: () -> Unit,
-    onConnect: (String) -> Unit,
+    onConnect: (String, String?) -> Unit,
     onHostListen: () -> Unit,
     onOpenSettings: () -> Unit,
     onRequestBatteryOpt: () -> Unit
 ) {
-    val gatewayIp = PeerDiscovery.guessHotspotGateway(localIp)
+    val context = LocalContext.current
+    val gatewayIp = remember(localIp) { PeerDiscovery.getDefaultGatewayIp(context, localIp) }
 
     Column(
         modifier = Modifier
@@ -499,7 +500,7 @@ private fun LobbyScreen(
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier
                             .weight(1f)
-                            .clickable { onConnect(lastPeerIp) }
+                            .clickable { onConnect(lastPeerIp, lastPeerName.ifBlank { null }) }
                     ) {
                         Column(
                             modifier = Modifier.padding(14.dp),
@@ -533,7 +534,7 @@ private fun LobbyScreen(
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier
                             .weight(1f)
-                            .clickable { onConnect(gatewayIp) }
+                            .clickable { onConnect(gatewayIp, null) }
                     ) {
                         Column(
                             modifier = Modifier.padding(14.dp),
@@ -610,7 +611,7 @@ private fun LobbyScreen(
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { onConnect(peer.host) }
+                        .clickable { onConnect(peer.host, peer.name) }
                 ) {
                     Row(
                         modifier = Modifier
@@ -673,7 +674,7 @@ private fun LobbyScreen(
                     modifier = Modifier.weight(1f)
                 )
                 Button(
-                    onClick = { if (manualIp.isNotBlank()) onConnect(manualIp.trim()) },
+                    onClick = { if (manualIp.isNotBlank()) onConnect(manualIp.trim(), null) },
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = Color.Black),
                     modifier = Modifier.height(54.dp)

@@ -39,3 +39,7 @@ AGENTS.md
 Thumbs.db
 *.swp
 .vscode/
+
+# Local audio/video test recordings & DSP outputs
+test_audio/
+test_audio_outputs/

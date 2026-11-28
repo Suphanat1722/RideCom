@@ -1,6 +1,8 @@
 package com.ridecom.network
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
@@ -184,6 +186,43 @@ class PeerDiscovery(context: Context) {
             } catch (_: Throwable) {
                 null
             }
+        }
+
+        /**
+         * Reads the real OS IPv4 default gateway from active Wi-Fi LinkProperties (handles Android 11+
+         * randomized Hotspot host IPs such as 192.168.187.142 that no longer end in .1), falling back
+         * to x.x.x.1 only when OS routing metadata is unavailable.
+         */
+        fun getDefaultGatewayIp(context: Context, localIp: String? = getLocalWifiIp()): String? {
+            try {
+                val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                if (cm != null) {
+                    val activeNet = cm.activeNetwork
+                    val nets = buildList {
+                        if (activeNet != null) add(activeNet)
+                        @Suppress("DEPRECATION")
+                        cm.allNetworks.forEach { if (it != activeNet) add(it) }
+                    }
+                    for (net in nets) {
+                        val caps = cm.getNetworkCapabilities(net) ?: continue
+                        if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
+                        val lp = cm.getLinkProperties(net) ?: continue
+                        val defaultRouteGw = lp.routes
+                            .firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }
+                            ?.gateway?.hostAddress
+                        if (!defaultRouteGw.isNullOrBlank() && defaultRouteGw != "0.0.0.0" && defaultRouteGw != localIp) {
+                            return defaultRouteGw
+                        }
+                        val anyGw = lp.routes
+                            .firstOrNull { it.gateway is Inet4Address && it.gateway?.isAnyLocalAddress == false }
+                            ?.gateway?.hostAddress
+                        if (!anyGw.isNullOrBlank() && anyGw != "0.0.0.0" && anyGw != localIp) {
+                            return anyGw
+                        }
+                    }
+                }
+            } catch (_: Throwable) {}
+            return guessHotspotGateway(localIp)
         }
 
         fun guessHotspotGateway(localIp: String?): String? {

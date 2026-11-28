@@ -263,7 +263,7 @@ public sealed class MainForm : Form
             BorderColor = PanelBorder
         };
 
-        _voxLabel.Text = "VOX GATE • -54 dB  (Slide left to -70 dB for Always-Open)";
+        _voxLabel.Text = "VOX GATE • -46 dB  (Slide left to -70 dB for Always-Open)";
         _voxLabel.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
         _voxLabel.ForeColor = Color.White;
         _voxLabel.Location = new Point(14, 12);
@@ -272,7 +272,7 @@ public sealed class MainForm : Form
 
         _levelMeter.Location = new Point(14, 36);
         _levelMeter.Size = new Size(400, 12);
-        _levelMeter.GateFraction = (-54f + 70f) / 70f;
+        _levelMeter.GateFraction = (-46f + 70f) / 70f;
         voxCard.Controls.Add(_levelMeter);
 
         _voxSlider.Location = new Point(10, 54);
@@ -280,7 +280,7 @@ public sealed class MainForm : Form
         _voxSlider.BackColor = PanelBg;
         _voxSlider.Minimum = -70;
         _voxSlider.Maximum = -10;
-        _voxSlider.Value = -54;
+        _voxSlider.Value = -46;
         _voxSlider.TickFrequency = 10;
         _voxSlider.ValueChanged += (_, _) =>
         {

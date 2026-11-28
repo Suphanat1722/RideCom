@@ -2,6 +2,7 @@ package com.ridecom.protocol
 
 import com.ridecom.audio.VoxGate
 import com.ridecom.audio.WindMode
+import com.ridecom.network.PeerSessionFilter
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -137,30 +138,171 @@ class RideComProtocolTest {
     }
 
     @Test
-    fun adaptiveVoxOpensOnSpeechInFanAndSupportsAlwaysOpen() {
-        val gate = VoxGate(thresholdDb = -54f, hangoverMs = 400L)
+    fun harmonicVoxRejectsLoudTrafficEvenOnLevelBurstAndOpensOnThreeFrameSpeech() {
+        val gate = VoxGate(thresholdDb = -46f, hangoverMs = 280L)
 
-        // Quiet wind (-45dB) below floor+margin should not open gate
-        val openOnWind = gate.processWithDsp(
-            filteredDb = -45f,
-            noiseFloorDb = -46f,
-            windMode = WindMode.HIGHWAY,
-            nowMs = 1000L
+        // 1. Loud red-light traffic: ambient floor at -28 dB, exhaust/brake rumble at -22 dB with low speech confidence
+        assertFalse(
+            gate.processWithDsp(
+                filteredDb = -22f,
+                noiseFloorDb = -28f,
+                windMode = WindMode.CRUISE,
+                speechConfidence = 0.18f,
+                nowMs = 1000L
+            )
         )
-        assertFalse(openOnWind)
-
-        // Even in direct fan wind, normal speech (-34dB) easily crosses the -40.3dB protective ceiling
-        val openOnSpeechInFan = gate.processWithDsp(
-            filteredDb = -34f,
-            noiseFloorDb = -20f,
-            windMode = WindMode.HIGHWAY,
-            nowMs = 1020L
+        assertFalse(
+            gate.processWithDsp(
+                filteredDb = -21f,
+                noiseFloorDb = -28f,
+                windMode = WindMode.CRUISE,
+                speechConfidence = 0.22f,
+                nowMs = 1020L
+            )
         )
-        assertTrue(openOnSpeechInFan)
 
-        // Always-Open mode when slider is at <= -68dB
+        // 1b. +15 dB non-harmonic wind/traffic gust above activeThreshold in CRUISE MUST be rejected (no level bypass)
+        for (frameIdx in 0..4) {
+            assertFalse(
+                gate.processWithDsp(
+                    filteredDb = -4f,
+                    noiseFloorDb = -28f,
+                    windMode = WindMode.CRUISE,
+                    speechConfidence = 0.20f,
+                    nowMs = 1030L + frameIdx * 20L
+                )
+            )
+        }
+
+        // 2. Brief 2-frame (40ms) roadside horn/visor tap is rejected by 3-frame onset confirmation
+        assertFalse(
+            gate.processWithDsp(
+                filteredDb = -12f,
+                noiseFloorDb = -28f,
+                windMode = WindMode.CRUISE,
+                speechConfidence = 0.70f,
+                nowMs = 1200L
+            )
+        )
+        assertFalse(
+            gate.processWithDsp(
+                filteredDb = -13f,
+                noiseFloorDb = -28f,
+                windMode = WindMode.CRUISE,
+                speechConfidence = 0.68f,
+                nowMs = 1220L
+            )
+        )
+        assertFalse(
+            gate.processWithDsp(
+                filteredDb = -26f,
+                noiseFloorDb = -28f,
+                windMode = WindMode.CRUISE,
+                speechConfidence = 0.10f,
+                nowMs = 1240L
+            )
+        )
+
+        // 3. Genuine 3-frame (60ms) human speech above adaptive gate opens cleanly on the 3rd frame
+        assertFalse(
+            gate.processWithDsp(
+                filteredDb = -16f,
+                noiseFloorDb = -28f,
+                windMode = WindMode.HIGHWAY,
+                speechConfidence = 0.68f,
+                nowMs = 1300L
+            )
+        )
+        assertFalse(
+            gate.processWithDsp(
+                filteredDb = -15f,
+                noiseFloorDb = -28f,
+                windMode = WindMode.HIGHWAY,
+                speechConfidence = 0.72f,
+                nowMs = 1320L
+            )
+        )
+        assertTrue(
+            gate.processWithDsp(
+                filteredDb = -15f,
+                noiseFloorDb = -28f,
+                windMode = WindMode.HIGHWAY,
+                speechConfidence = 0.74f,
+                nowMs = 1340L
+            )
+        )
+
+        // 4. Slider is no longer artificially capped at -40 dB: setting -18 dB raises gate to >= -18 dB
+        gate.reset()
+        gate.thresholdDb = -18f
+        assertTrue(gate.effectiveThresholdDb(WindMode.CRUISE, noiseFloorDb = -55f) >= -18f)
+
+        // 5. Always-Open mode when slider is at <= -68 dB
         gate.thresholdDb = -70f
         assertTrue(gate.isAlwaysOpen())
-        assertTrue(gate.processWithDsp(-85f, -50f, WindMode.HIGHWAY, 2000L))
+        assertTrue(gate.processWithDsp(-85f, -50f, WindMode.HIGHWAY, speechConfidence = 0f, nowMs = 2000L))
+    }
+
+    @Test
+    fun peerSessionFilterBlocksThirdPartyHijackAndAllowsPartnerRoam() {
+        val filter = PeerSessionFilter(localSenderId = 100)
+
+        // Rider B connects in Zero-Touch mode
+        assertTrue(filter.shouldAccept("192.168.43.20", 200, PacketType.HELLO, "RiderB", 1000L))
+        assertEquals(200, filter.lockedSenderId)
+
+        // Rider C broadcasts HELLO on the same Hotspot while Rider B is active -> MUST BE BLOCKED
+        assertFalse(filter.shouldAccept("192.168.43.30", 300, PacketType.HELLO, "RiderC", 1500L))
+        assertFalse(filter.shouldAccept("192.168.43.30", 300, PacketType.AUDIO, null, 1520L))
+        assertEquals(200, filter.lockedSenderId)
+
+        // Rider B roams to a new IP with the same senderId -> ALLOWED
+        assertTrue(filter.shouldAccept("192.168.43.25", 200, PacketType.AUDIO, null, 2000L))
+
+        // Rider B sends BYE -> releases lock so Rider C can connect afterward
+        assertTrue(filter.shouldAccept("192.168.43.25", 200, PacketType.BYE, null, 2500L))
+        assertEquals(null, filter.lockedSenderId)
+        assertTrue(filter.shouldAccept("192.168.43.30", 300, PacketType.HELLO, "RiderC", 2600L))
+        assertEquals(300, filter.lockedSenderId)
+    }
+
+    @Test
+    fun peerSessionFilterSmartReconnectMatchesExpectedNameOnRandomizedSubnet() {
+        val filter = PeerSessionFilter(
+            localSenderId = 100,
+            pinnedHost = "192.168.187.142",
+            expectedPeerName = "Galaxy A12"
+        )
+
+        // Unrelated 3rd rider on new subnet is rejected
+        assertFalse(filter.shouldAccept("192.168.99.55", 300, PacketType.HELLO, "RandomRider", 1000L))
+
+        // Saved partner appears on a newly randomized Android 11+ Hotspot subnet with matching name -> ACCEPTED
+        assertTrue(filter.shouldAccept("192.168.99.210", 200, PacketType.HELLO, "Galaxy A12", 2500L))
+        assertEquals(200, filter.lockedSenderId)
+    }
+
+    @Test
+    fun coalescedMusicFramesUnpackCleanlyWithZeroLoss() {
+        val jb = JitterBuffer(JitterPreset.STABLE)
+        val frames = (0 until 6).map { byteArrayOf((it + 10).toByte()) }
+
+        // Simulate 25 pps coalesced transmission: packets sent on odd sequences (1, 3, 5) carrying (prev, curr)
+        for (odd in listOf(1, 3, 5)) {
+            val (wire, hasRedundant) = RideComProtocol.packDualFrame(frames[odd], frames[odd - 1])
+            assertTrue(hasRedundant)
+            val flags = RideComProtocol.FLAG_FEC_PRESENT
+            val (primary, prev) = RideComProtocol.unpackDualFrame(wire, flags)
+            assertNotNull(prev)
+            jb.push(odd - 1, prev!!, flags and RideComProtocol.FLAG_TALKSPURT_END.inv())
+            jb.push(odd, primary, flags)
+        }
+
+        for (i in 0 until 6) {
+            val res = jb.pop()
+            assertTrue("Expected Frame at $i but got $res", res is PopResult.Frame)
+            assertArrayEquals(frames[i], (res as PopResult.Frame).payload)
+        }
+        assertEquals(0L, jb.totalLost)
     }
 }

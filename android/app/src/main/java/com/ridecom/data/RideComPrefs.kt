@@ -21,8 +21,8 @@ class RideComPrefs(context: Context) {
         set(value) = prefs.edit().putString("last_peer_name", value).apply()
 
     var voxThresholdDb: Float
-        get() = prefs.getFloat("vox_threshold_db", -54f)
-        set(value) = prefs.edit().putFloat("vox_threshold_db", value).apply()
+        get() = prefs.getFloat("vox_threshold_db_v2", -46f)
+        set(value) = prefs.edit().putFloat("vox_threshold_db_v2", value).apply()
 
     var jitterPreset: JitterPreset
         get() {

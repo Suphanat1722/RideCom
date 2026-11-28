@@ -400,6 +400,21 @@ internal sealed class JitterWaveProvider : IWaveProvider
         {
             Array.Clear(_voiceScratch, 0, _voiceScratch.Length);
         }
+        else
+        {
+            for (int i = 0; i < RideComProtocol.FrameSamples; i++)
+            {
+                int s = _voiceScratch[i];
+                int absS = Math.Abs(s);
+                if (absS > 18000)
+                {
+                    int sign = s >= 0 ? 1 : -1;
+                    double excess = (absS - 18000) / 4900.0;
+                    int soft = 18000 + (int)(4900.0 * Math.Tanh(excess));
+                    _voiceScratch[i] = (short)Math.Clamp(sign * soft, -22900, 22900);
+                }
+            }
+        }
 
         if (hasMusic)
         {
@@ -520,6 +535,8 @@ public sealed class RideComEngine : IDisposable
     private CancellationTokenSource? _cts;
 
     private IPEndPoint? _peerEndpoint;
+    private IPAddress? _pinnedPeerIp;
+    private ushort? _lockedSenderId;
     private volatile string _peerName = "";
     private long _lastPeerRxMs;
     private long _lastMusicRxMs;
@@ -532,13 +549,21 @@ public sealed class RideComEngine : IDisposable
     private readonly short[] _silenceFrame = new short[RideComProtocol.FrameSamples];
 
     private long _lastVoxOpenMs;
+    private int _voxOnsetFrames;
+    private bool _voxCurrentlyOpen;
+    private readonly short[][] _preRoll = { new short[RideComProtocol.FrameSamples], new short[RideComProtocol.FrameSamples], new short[RideComProtocol.FrameSamples] };
+    private int _preRollCount;
+    private int _preRollWrite;
+    private double _hpB0, _hpB1, _hpB2, _hpA1, _hpA2;
+    private double _lpB0, _lpB1, _lpB2, _lpA1, _lpA2;
+    private double _hpZ1, _hpZ2, _lpZ1, _lpZ2;
     private volatile float _lastInputDb = -90f;
     private volatile bool _lastVoxOpen;
     private bool _wasTransmitting;
 
     public volatile bool Active;
     public volatile bool Muted;
-    public volatile float VoxThresholdDb = -54f;
+    public volatile float VoxThresholdDb = -46f;
     public string LocalName { get; set; } = Environment.MachineName;
 
     public event Action<RideComStatus>? StatusUpdated;
@@ -555,6 +580,27 @@ public sealed class RideComEngine : IDisposable
         _voiceDecoder = OpusDecoder.Create(RideComProtocol.SampleRate, RideComProtocol.Channels);
         _musicDecoder = OpusDecoder.Create(RideComProtocol.SampleRate, RideComProtocol.Channels);
         _musicBuffer.SetTargetFrames(4); // 80ms smooth buffer for incoming music
+
+        const double q = 0.7071067811865476;
+        double w0Hp = 2.0 * Math.PI * 200.0 / RideComProtocol.SampleRate;
+        double cosHp = Math.Cos(w0Hp);
+        double alphaHp = Math.Sin(w0Hp) / (2.0 * q);
+        double a0Hp = 1.0 + alphaHp;
+        _hpB0 = ((1.0 + cosHp) * 0.5) / a0Hp;
+        _hpB1 = (-(1.0 + cosHp)) / a0Hp;
+        _hpB2 = ((1.0 + cosHp) * 0.5) / a0Hp;
+        _hpA1 = (-2.0 * cosHp) / a0Hp;
+        _hpA2 = (1.0 - alphaHp) / a0Hp;
+
+        double w0Lp = 2.0 * Math.PI * 4600.0 / RideComProtocol.SampleRate;
+        double cosLp = Math.Cos(w0Lp);
+        double alphaLp = Math.Sin(w0Lp) / (2.0 * q);
+        double a0Lp = 1.0 + alphaLp;
+        _lpB0 = ((1.0 - cosLp) * 0.5) / a0Lp;
+        _lpB1 = (1.0 - cosLp) / a0Lp;
+        _lpB2 = ((1.0 - cosLp) * 0.5) / a0Lp;
+        _lpA1 = (-2.0 * cosLp) / a0Lp;
+        _lpA2 = (1.0 - alphaLp) / a0Lp;
     }
 
     public void SetBufferFrames(int frames) => _voiceBuffer.SetTargetFrames(frames);
@@ -582,12 +628,22 @@ public sealed class RideComEngine : IDisposable
         _peerName = "";
         _prevVoiceOpus = null;
         _captureAccum.Clear();
+        _preRollCount = 0;
+        _preRollWrite = 0;
 
         lock (_peerLock)
         {
-            _peerEndpoint = !string.IsNullOrWhiteSpace(targetIp) && IPAddress.TryParse(targetIp.Trim(), out var ip)
-                ? new IPEndPoint(ip, RideComProtocol.DefaultPort)
-                : null;
+            _lockedSenderId = null;
+            if (!string.IsNullOrWhiteSpace(targetIp) && IPAddress.TryParse(targetIp.Trim(), out var ip))
+            {
+                _pinnedPeerIp = ip;
+                _peerEndpoint = new IPEndPoint(ip, RideComProtocol.DefaultPort);
+            }
+            else
+            {
+                _pinnedPeerIp = null;
+                _peerEndpoint = null;
+            }
         }
 
         try
@@ -735,12 +791,29 @@ public sealed class RideComEngine : IDisposable
         {
             var pcm = new short[RideComProtocol.FrameSamples];
             double sumSq = 0;
+            // 2nd-order Butterworth 200Hz HPF + 4.6kHz anti-harshness LPF + -3.1 dBFS comfort ceiling
             for (int i = 0; i < RideComProtocol.FrameSamples; i++)
             {
-                short s = (short)(_captureAccum[i * 2] | (_captureAccum[i * 2 + 1] << 8));
-                pcm[i] = s;
-                double norm = s / 32768.0;
-                sumSq += norm * norm;
+                short rawS = (short)(_captureAccum[i * 2] | (_captureAccum[i * 2 + 1] << 8));
+                double x = rawS / 32768.0;
+
+                double hp = _hpB0 * x + _hpZ1;
+                _hpZ1 = _hpB1 * x - _hpA1 * hp + _hpZ2;
+                _hpZ2 = _hpB2 * x - _hpA2 * hp;
+
+                double y = _lpB0 * hp + _lpZ1;
+                _lpZ1 = _lpB1 * hp - _lpA1 * y + _lpZ2;
+                _lpZ2 = _lpB2 * hp - _lpA2 * y;
+
+                double absY = Math.Abs(y);
+                if (absY > 0.55)
+                {
+                    double sign = y >= 0 ? 1.0 : -1.0;
+                    y = sign * (0.55 + 0.15 * Math.Tanh((absY - 0.55) / 0.15));
+                }
+
+                pcm[i] = (short)Math.Clamp((int)Math.Round(y * 32767.0), short.MinValue, short.MaxValue);
+                sumSq += y * y;
             }
             _captureAccum.RemoveRange(0, RideComProtocol.FrameBytes);
 
@@ -750,14 +823,52 @@ public sealed class RideComEngine : IDisposable
 
             long nowMs = _clock.ElapsedMilliseconds;
             bool gateOpen;
-            if (VoxThresholdDb <= -68f || db >= VoxThresholdDb)
+            if (VoxThresholdDb <= -68f)
             {
                 _lastVoxOpenMs = nowMs;
+                _voxCurrentlyOpen = true;
+                _voxOnsetFrames = 3;
                 gateOpen = true;
+            }
+            else if (_voxCurrentlyOpen)
+            {
+                if (db >= VoxThresholdDb - 2.5f)
+                {
+                    _lastVoxOpenMs = nowMs;
+                    gateOpen = true;
+                }
+                else if ((nowMs - _lastVoxOpenMs) <= 240)
+                {
+                    gateOpen = true;
+                }
+                else
+                {
+                    _voxCurrentlyOpen = false;
+                    _voxOnsetFrames = 0;
+                    gateOpen = false;
+                }
             }
             else
             {
-                gateOpen = (nowMs - _lastVoxOpenMs) <= 500;
+                if (db >= VoxThresholdDb)
+                {
+                    _voxOnsetFrames++;
+                    if (_voxOnsetFrames >= 3)
+                    {
+                        _voxCurrentlyOpen = true;
+                        _lastVoxOpenMs = nowMs;
+                        gateOpen = true;
+                    }
+                    else
+                    {
+                        gateOpen = false;
+                    }
+                }
+                else
+                {
+                    _voxOnsetFrames = 0;
+                    gateOpen = false;
+                }
             }
 
             bool shouldTx = !Muted && gateOpen;
@@ -765,7 +876,41 @@ public sealed class RideComEngine : IDisposable
 
             if (shouldTx)
             {
-                _wasTransmitting = true;
+                if (!_wasTransmitting)
+                {
+                    _wasTransmitting = true;
+                    int prCount = _preRollCount;
+                    int startSlot = (prCount == 3) ? _preRollWrite : 0;
+                    for (int p = 0; p < prCount; p++)
+                    {
+                        var prFrame = (short[])_preRoll[(startSlot + p) % 3].Clone();
+                        if (prCount == 3)
+                        {
+                            float gStart = p == 0 ? 0.30f : (p == 1 ? 0.60f : 0.90f);
+                            float gEnd = p == 0 ? 0.60f : (p == 1 ? 0.90f : 1.00f);
+                            float invLen = 1f / prFrame.Length;
+                            for (int k = 0; k < prFrame.Length; k++)
+                            {
+                                float gain = gStart + (gEnd - gStart) * (k * invLen);
+                                prFrame[k] = (short)Math.Clamp((int)(prFrame[k] * gain), short.MinValue, short.MaxValue);
+                            }
+                        }
+                        int prLen;
+                        lock (_encodeLock)
+                        {
+                            prLen = _encoder.Encode(prFrame, 0, RideComProtocol.FrameSamples, _opusScratch, 0, _opusScratch.Length);
+                        }
+                        if (prLen > 0)
+                        {
+                            var prPayload = new byte[prLen];
+                            Buffer.BlockCopy(_opusScratch, 0, prPayload, 0, prLen);
+                            SendAudioWithRedundancy(RideComProtocol.FlagVoiceActive, prPayload);
+                        }
+                    }
+                    _preRollCount = 0;
+                    _preRollWrite = 0;
+                }
+
                 int encodedLen;
                 lock (_encodeLock)
                 {
@@ -778,20 +923,26 @@ public sealed class RideComEngine : IDisposable
                     SendAudioWithRedundancy(RideComProtocol.FlagVoiceActive, payload);
                 }
             }
-            else if (_wasTransmitting)
+            else
             {
-                _wasTransmitting = false;
-                int encodedLen;
-                lock (_encodeLock)
+                if (_wasTransmitting)
                 {
-                    encodedLen = _encoder.Encode(_silenceFrame, 0, RideComProtocol.FrameSamples, _opusScratch, 0, _opusScratch.Length);
+                    _wasTransmitting = false;
+                    int encodedLen;
+                    lock (_encodeLock)
+                    {
+                        encodedLen = _encoder.Encode(_silenceFrame, 0, RideComProtocol.FrameSamples, _opusScratch, 0, _opusScratch.Length);
+                    }
+                    if (encodedLen > 0)
+                    {
+                        var payload = new byte[encodedLen];
+                        Buffer.BlockCopy(_opusScratch, 0, payload, 0, encodedLen);
+                        SendAudioWithRedundancy(RideComProtocol.FlagTalkspurtEnd, payload);
+                    }
                 }
-                if (encodedLen > 0)
-                {
-                    var payload = new byte[encodedLen];
-                    Buffer.BlockCopy(_opusScratch, 0, payload, 0, encodedLen);
-                    SendAudioWithRedundancy(RideComProtocol.FlagTalkspurtEnd, payload);
-                }
+                Buffer.BlockCopy(pcm, 0, _preRoll[_preRollWrite], 0, RideComProtocol.FrameBytes);
+                _preRollWrite = (_preRollWrite + 1) % 3;
+                if (_preRollCount < 3) _preRollCount++;
             }
         }
     }
@@ -831,14 +982,59 @@ public sealed class RideComEngine : IDisposable
                 ushort senderId = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(6, 2));
                 if (senderId == _senderId) continue;
 
+                long nowMs = _clock.ElapsedMilliseconds;
+                bool accepted;
                 lock (_peerLock)
                 {
-                    _lastPeerRxMs = _clock.ElapsedMilliseconds;
-                    if (_peerEndpoint == null || !_peerEndpoint.Address.Equals(remote.Address) || _peerEndpoint.Port != remote.Port)
+                    bool alive = _lockedSenderId.HasValue && _lastPeerRxMs > 0 && (nowMs - _lastPeerRxMs) < 3500;
+                    if (alive)
                     {
-                        _peerEndpoint = new IPEndPoint(remote.Address, remote.Port);
+                        if (senderId != _lockedSenderId!.Value)
+                        {
+                            accepted = false;
+                        }
+                        else
+                        {
+                            accepted = true;
+                            if (type == PacketType.Bye)
+                            {
+                                _lockedSenderId = null;
+                                _lastPeerRxMs = 0;
+                            }
+                            else
+                            {
+                                _lastPeerRxMs = nowMs;
+                                if (_peerEndpoint == null || !_peerEndpoint.Address.Equals(remote.Address) || _peerEndpoint.Port != remote.Port)
+                                {
+                                    _peerEndpoint = new IPEndPoint(remote.Address, remote.Port);
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        if (_pinnedPeerIp != null && !remote.Address.Equals(_pinnedPeerIp))
+                        {
+                            accepted = false;
+                        }
+                        else
+                        {
+                            accepted = true;
+                            if (type == PacketType.Bye)
+                            {
+                                _lockedSenderId = null;
+                                _lastPeerRxMs = 0;
+                            }
+                            else
+                            {
+                                _lockedSenderId = senderId;
+                                _lastPeerRxMs = nowMs;
+                                _peerEndpoint = new IPEndPoint(remote.Address, remote.Port);
+                            }
+                        }
                     }
                 }
+                if (!accepted) continue;
 
                 int payloadLen = data.Length - RideComProtocol.HeaderSize;
                 switch (type)
@@ -928,10 +1124,13 @@ public sealed class RideComEngine : IDisposable
                     {
                         SendPacketTo(PacketType.Hello, 0, 0, helloBytes, target);
                     }
-                    // Zero-Touch Broadcast Auto-Connect across active subnet
-                    foreach (var bcast in GetSubnetBroadcastEndpoints())
+                    // Zero-Touch Broadcast Auto-Connect only when no explicit IP was pinned
+                    if (_pinnedPeerIp == null)
                     {
-                        SendPacketTo(PacketType.Hello, 0, 0, helloBytes, bcast);
+                        foreach (var bcast in GetSubnetBroadcastEndpoints())
+                        {
+                            SendPacketTo(PacketType.Hello, 0, 0, helloBytes, bcast);
+                        }
                     }
                 }
                 else if (target != null)

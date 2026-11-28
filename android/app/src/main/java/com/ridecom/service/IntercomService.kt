@@ -29,6 +29,7 @@ import com.ridecom.audio.WindDsp
 import com.ridecom.audio.WindMode
 import com.ridecom.codec.OpusCodec
 import com.ridecom.data.RideComPrefs
+import com.ridecom.network.PeerDiscovery
 import com.ridecom.network.UdpIntercomClient
 import com.ridecom.protocol.JitterBuffer
 import com.ridecom.protocol.JitterPreset
@@ -52,9 +53,9 @@ data class IntercomState(
     val pttPressed: Boolean = false,
     val voxOpen: Boolean = false,
     val inputLevelDb: Float = -90f,
-    val noiseFloorDb: Float = -58f,
-    val effectiveGateDb: Float = -54f,
-    val voxThresholdDb: Float = -54f,
+    val noiseFloorDb: Float = -52f,
+    val effectiveGateDb: Float = -46f,
+    val voxThresholdDb: Float = -46f,
     val windMode: WindMode = WindMode.CRUISE,
     val rttMs: Int = 0,
     val packetLossPct: Float = 0f,
@@ -92,6 +93,9 @@ class IntercomService : Service() {
 
     private val silenceFrame = ShortArray(RideComProtocol.FRAME_SAMPLES)
     private val musicDecodeBuf = ShortArray(RideComProtocol.FRAME_SAMPLES)
+    private val voicePreRoll = Array(3) { ShortArray(RideComProtocol.FRAME_SAMPLES) }
+    private var voicePreRollCount = 0
+    private var voicePreRollWrite = 0
     private var wasTransmittingVoice = false
     private var wasTransmittingMusic = false
     private var consecutiveVoicePlc = 0
@@ -158,7 +162,8 @@ class IntercomService : Service() {
             ACTION_START -> {
                 val targetIp = intent.getStringExtra(EXTRA_TARGET_IP)
                 val deviceName = intent.getStringExtra(EXTRA_DEVICE_NAME) ?: prefs.deviceName
-                startIntercom(targetIp, deviceName)
+                val expectedPeerName = intent.getStringExtra(EXTRA_EXPECTED_PEER_NAME)
+                startIntercom(targetIp, deviceName, expectedPeerName)
             }
             ACTION_STOP -> {
                 stopIntercom()
@@ -183,7 +188,7 @@ class IntercomService : Service() {
         }
     }
 
-    private fun startIntercom(targetIp: String?, deviceName: String) {
+    private fun startIntercom(targetIp: String?, deviceName: String, expectedPeerName: String? = null) {
         if (_state.value.active) return
 
         val hasMicPerm = ContextCompat.checkSelfPermission(
@@ -223,6 +228,7 @@ class IntercomService : Service() {
             acquireLocks()
 
             val current = _state.value
+            voxGate.reset()
             voxGate.thresholdDb = current.voxThresholdDb
             cueMixer.enabled = current.audioCuesEnabled
             cueMixer.clear()
@@ -230,6 +236,8 @@ class IntercomService : Service() {
             voiceJitterBuffer.setPreset(current.jitterPreset)
             musicJitterBuffer.reset()
             musicJitterBuffer.setPreset(JitterPreset.STABLE)
+            voicePreRollCount = 0
+            voicePreRollWrite = 0
             wasTransmittingVoice = false
             wasTransmittingMusic = false
             consecutiveVoicePlc = 0
@@ -251,8 +259,11 @@ class IntercomService : Service() {
             val client = UdpIntercomClient(localName = deviceName)
             udpClient = client
 
+            val gatewayHint = PeerDiscovery.getDefaultGatewayIp(this)
             client.start(
                 targetHost = targetIp,
+                expectedPeerName = expectedPeerName,
+                gatewayHintIp = gatewayHint,
                 onAudioPacket = { packet ->
                     pushUnpackedToBuffer(packet, voiceJitterBuffer)
                 },
@@ -300,16 +311,23 @@ class IntercomService : Service() {
             engine.start(
                 onCaptureFrame = { pcm ->
                     val s = _state.value
-                    // 1. Run Native C++ Motorcycle Wind-Noise Killer DSP
+                    val nowMs = SystemClock.elapsedRealtime()
+                    val remoteSpeaking = (nowMs - lastRemoteVoiceMs) < 550L
+
+                    // 1. Run Native C++ Motorcycle Wind & Traffic Noise Suppressor DSP
                     dsp.processInPlace(pcm)
                     val filteredDb = dsp.lastFilteredDb
                     val floorDb = dsp.lastNoiseFloorDb
+                    val speechConf = dsp.lastSpeechConfidence
 
-                    // 2. Evaluate Adaptive SNR VOX gate
+                    // 2. Evaluate Harmonic-Aware Adaptive SNR VOX gate
                     val gateOpen = voxGate.processWithDsp(
                         filteredDb = filteredDb,
                         noiseFloorDb = floorDb,
-                        windMode = s.windMode
+                        windMode = s.windMode,
+                        speechConfidence = speechConf,
+                        remoteSpeaking = remoteSpeaking,
+                        nowMs = nowMs
                     )
                     val shouldTxVoice = when {
                         s.muted -> false
@@ -317,27 +335,61 @@ class IntercomService : Service() {
                         else -> gateOpen
                     }
 
-                    val nowMs = SystemClock.elapsedRealtime()
-                    val remoteSpeaking = (nowMs - lastRemoteVoiceMs) < 550L
-
-                    // 3. Transmit Voice Stream (PacketType.AUDIO) on dedicated voice codec
+                    // 3. Transmit Voice Stream (PacketType.AUDIO) with 3-frame (60ms) Pre-Roll + progressive ramp
+                    val txFlags = RideComProtocol.FLAG_VOICE_ACTIVE or
+                        (if (s.pttMode && s.pttPressed) RideComProtocol.FLAG_PTT_ACTIVE else 0)
                     if (shouldTxVoice) {
-                        wasTransmittingVoice = true
+                        if (!wasTransmittingVoice) {
+                            wasTransmittingVoice = true
+                            val prCount = voicePreRollCount
+                            val startSlot = if (prCount == 3) voicePreRollWrite else 0
+                            for (p in 0 until prCount) {
+                                val prFrame = voicePreRoll[(startSlot + p) % 3].copyOf()
+                                if (prCount == 3) {
+                                    val gStart = when (p) {
+                                        0 -> 0.30f
+                                        1 -> 0.60f
+                                        else -> 0.90f
+                                    }
+                                    val gEnd = when (p) {
+                                        0 -> 0.60f
+                                        1 -> 0.90f
+                                        else -> 1.00f
+                                    }
+                                    val invLen = 1.0f / prFrame.size.toFloat()
+                                    for (k in prFrame.indices) {
+                                        val gain = gStart + (gEnd - gStart) * (k * invLen)
+                                        prFrame[k] = (prFrame[k] * gain).toInt().coerceIn(-32768, 32767).toShort()
+                                    }
+                                } else if (p == 0) {
+                                    AudioCueMixer.applyFade(prFrame, fadeIn = true)
+                                }
+                                val encPr = vCodec.encode(prFrame)
+                                if (encPr.isNotEmpty()) {
+                                    client.sendAudio(encPr, txFlags)
+                                }
+                            }
+                            voicePreRollCount = 0
+                            voicePreRollWrite = 0
+                        }
                         val t0 = System.nanoTime()
                         val encodedVoice = vCodec.encode(pcm)
                         perfEncTotalUs += (System.nanoTime() - t0) / 1000L
                         perfEncCount++
                         if (encodedVoice.isNotEmpty()) {
-                            val flags = RideComProtocol.FLAG_VOICE_ACTIVE or
-                                (if (s.pttMode && s.pttPressed) RideComProtocol.FLAG_PTT_ACTIVE else 0)
-                            client.sendAudio(encodedVoice, flags)
+                            client.sendAudio(encodedVoice, txFlags)
                         }
-                    } else if (wasTransmittingVoice) {
-                        wasTransmittingVoice = false
-                        val encodedEnd = vCodec.encode(silenceFrame)
-                        if (encodedEnd.isNotEmpty()) {
-                            client.sendAudio(encodedEnd, RideComProtocol.FLAG_TALKSPURT_END)
+                    } else {
+                        if (wasTransmittingVoice) {
+                            wasTransmittingVoice = false
+                            val encodedEnd = vCodec.encode(silenceFrame)
+                            if (encodedEnd.isNotEmpty()) {
+                                client.sendAudio(encodedEnd, RideComProtocol.FLAG_TALKSPURT_END)
+                            }
                         }
+                        System.arraycopy(pcm, 0, voicePreRoll[voicePreRollWrite], 0, RideComProtocol.FRAME_SAMPLES)
+                        voicePreRollWrite = (voicePreRollWrite + 1) % 3
+                        if (voicePreRollCount < 3) voicePreRollCount++
                     }
 
                     // 4. Transmit Music Stream (PacketType.MUSIC) on dedicated 48kHz->16kHz music codec
@@ -350,13 +402,13 @@ class IntercomService : Service() {
                         wasTransmittingMusic = true
                         val encodedMusic = mCodec.encode(sysAudioFrame)
                         if (encodedMusic.isNotEmpty()) {
-                            client.sendMusic(encodedMusic, 0)
+                            client.sendMusic(encodedMusic, 0, coalesceDuringVoice = shouldTxVoice)
                         }
                     } else if (wasTransmittingMusic) {
                         wasTransmittingMusic = false
                         val encodedEnd = mCodec.encode(silenceFrame)
                         if (encodedEnd.isNotEmpty()) {
-                            client.sendMusic(encodedEnd, RideComProtocol.FLAG_TALKSPURT_END)
+                            client.sendMusic(encodedEnd, RideComProtocol.FLAG_TALKSPURT_END, coalesceDuringVoice = false)
                         }
                     }
 
@@ -380,7 +432,7 @@ class IntercomService : Service() {
                     uiTickCounter++
                     if (uiTickCounter >= 3) {
                         uiTickCounter = 0
-                        val effGate = voxGate.effectiveThresholdDb(s.windMode, floorDb)
+                        val effGate = voxGate.effectiveThresholdDb(s.windMode, floorDb, remoteSpeaking)
                         val remMusicActive = (nowMs - lastRemoteMusicMs) < 600L
                         _state.update {
                             it.copy(
@@ -459,6 +511,8 @@ class IntercomService : Service() {
 
                     if (!hasRemoteVoice) {
                         outPcm.fill(0)
+                    } else {
+                        applyRxComfortCeiling(outPcm)
                     }
                     wasPlayingRemoteVoice = hasRemoteVoice
 
@@ -542,9 +596,24 @@ class IntercomService : Service() {
         }
     }
 
+    private fun applyRxComfortCeiling(pcm: ShortArray) {
+        // Ear-comfort safety limiter: transparent up to -5.2 dBFS (18000), smooth ceiling at -3.1 dBFS (22900)
+        for (i in pcm.indices) {
+            val s = pcm[i].toInt()
+            val absS = kotlin.math.abs(s)
+            if (absS > 18000) {
+                val sign = if (s >= 0) 1 else -1
+                val excess = (absS - 18000).toDouble() / 4900.0
+                val soft = 18000 + (4900.0 * kotlin.math.tanh(excess)).toInt()
+                pcm[i] = (sign * soft).coerceIn(-22900, 22900).toShort()
+            }
+        }
+    }
+
     private fun stopIntercom() {
         systemAudioSharer.stop()
         cueMixer.clear()
+        voxGate.reset()
         audioEngine?.stop(); audioEngine = null
         udpClient?.stop(); udpClient = null
         voiceCodec?.release(); voiceCodec = null
@@ -788,6 +857,7 @@ class IntercomService : Service() {
         const val ACTION_TOGGLE_MUTE = "com.ridecom.TOGGLE_MUTE"
         const val EXTRA_TARGET_IP = "target_ip"
         const val EXTRA_DEVICE_NAME = "device_name"
+        const val EXTRA_EXPECTED_PEER_NAME = "expected_peer_name"
 
         private const val CHANNEL_ID = "ridecom_intercom_channel"
         private const val NOTIF_ID = 1001
@@ -814,11 +884,14 @@ class IntercomService : Service() {
             }
         }
 
-        fun start(context: Context, targetIp: String?, deviceName: String) {
+        fun start(context: Context, targetIp: String?, deviceName: String, expectedPeerName: String? = null) {
             val intent = Intent(context, IntercomService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_TARGET_IP, targetIp)
                 putExtra(EXTRA_DEVICE_NAME, deviceName)
+                if (!expectedPeerName.isNullOrBlank()) {
+                    putExtra(EXTRA_EXPECTED_PEER_NAME, expectedPeerName)
+                }
             }
             context.startForegroundService(intent)
         }

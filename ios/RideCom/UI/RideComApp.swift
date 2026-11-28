@@ -233,7 +233,7 @@ private struct LobbyView: View {
                 if !controller.lastPeerIp.isEmpty || gatewayIp != nil {
                     HStack(spacing: 10) {
                         if !controller.lastPeerIp.isEmpty {
-                            Button(action: { controller.start(targetIp: controller.lastPeerIp) }) {
+                            Button(action: { controller.start(targetIp: controller.lastPeerIp, expectedPeerName: controller.lastPeerName) }) {
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack {
                                         Image(systemName: "clock.arrow.circlepath")
@@ -317,7 +317,7 @@ private struct LobbyView: View {
                     .cornerRadius(14)
                 } else {
                     ForEach(discovery.peers) { peer in
-                        Button(action: { controller.start(targetIp: peer.host) }) {
+                        Button(action: { controller.start(targetIp: peer.host, expectedPeerName: peer.name) }) {
                             HStack {
                                 Circle()
                                     .fill(Theme.emerald)

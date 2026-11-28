@@ -16,6 +16,77 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
 
+/**
+ * Pure, testable session-pinning filter that prevents 3rd-party broadcast HELLO/AUDIO packets
+ * from hijacking an active 1-to-1 intercom call while still allowing the locked partner to roam
+ * across IP/port changes or reconnect by name if an Android 11+ Hotspot randomized its subnet.
+ */
+internal class PeerSessionFilter(
+    private val localSenderId: Int,
+    val pinnedHost: String? = null,
+    val expectedPeerName: String? = null,
+    private val sessionTimeoutMs: Long = 3500L
+) {
+    var lockedSenderId: Int? = null
+        private set
+    var lastPeerRxMs: Long = 0L
+        private set
+
+    fun isSessionAlive(nowMs: Long): Boolean =
+        lockedSenderId != null && lastPeerRxMs > 0L && (nowMs - lastPeerRxMs) < sessionTimeoutMs
+
+    fun shouldAccept(
+        srcIp: String,
+        pktSenderId: Int,
+        pktType: PacketType,
+        pktPeerName: String?,
+        nowMs: Long
+    ): Boolean {
+        if (pktSenderId == localSenderId) return false
+
+        val alive = isSessionAlive(nowMs)
+        if (alive) {
+            if (pktSenderId != lockedSenderId) {
+                return false
+            }
+            if (pktType == PacketType.BYE) {
+                lockedSenderId = null
+                lastPeerRxMs = 0L
+            } else {
+                lastPeerRxMs = nowMs
+            }
+            return true
+        }
+
+        // Not currently in an active session (initial connect or timed out)
+        if (!pinnedHost.isNullOrBlank()) {
+            val matchesPinnedIp = (srcIp == pinnedHost)
+            val matchesExpectedName = !expectedPeerName.isNullOrBlank() &&
+                (pktType == PacketType.HELLO || pktType == PacketType.HELLO_ACK) &&
+                !pktPeerName.isNullOrBlank() &&
+                pktPeerName.equals(expectedPeerName, ignoreCase = true)
+            if (!matchesPinnedIp && !matchesExpectedName) {
+                return false
+            }
+        }
+
+        if (pktType == PacketType.BYE) {
+            lockedSenderId = null
+            lastPeerRxMs = 0L
+            return true
+        }
+
+        lockedSenderId = pktSenderId
+        lastPeerRxMs = nowMs
+        return true
+    }
+
+    fun reset() {
+        lockedSenderId = null
+        lastPeerRxMs = 0L
+    }
+}
+
 class UdpIntercomClient(
     private val localName: String,
     private val bindPort: Int = RideComProtocol.DEFAULT_PORT
@@ -28,12 +99,17 @@ class UdpIntercomClient(
     private var socket: DatagramSocket? = null
     private var rxThread: Thread? = null
     private var keepAliveThread: Thread? = null
+    private var sessionFilter: PeerSessionFilter = PeerSessionFilter(senderId)
+    private var realGatewayIp: String? = null
 
     @Volatile
     private var prevVoiceOpus: ByteArray? = null
 
     @Volatile
     private var prevMusicOpus: ByteArray? = null
+
+    private var pendingCoalescedMusic: ByteArray? = null
+    private val musicTxLock = Any()
 
     @Volatile
     var peerAddress: InetAddress? = null
@@ -58,6 +134,8 @@ class UdpIntercomClient(
     fun start(
         targetHost: String?,
         targetPort: Int = bindPort,
+        expectedPeerName: String? = null,
+        gatewayHintIp: String? = null,
         onAudioPacket: (RideComPacket) -> Unit,
         onMusicPacket: (RideComPacket) -> Unit = {},
         onPeerUpdate: (connected: Boolean, name: String, ip: String, rttMs: Int) -> Unit
@@ -76,6 +154,14 @@ class UdpIntercomClient(
         peerPort = targetPort
         prevVoiceOpus = null
         prevMusicOpus = null
+        synchronized(musicTxLock) { pendingCoalescedMusic = null }
+        realGatewayIp = gatewayHintIp?.trim()?.takeIf { it.isNotEmpty() }
+        val normalizedTarget = targetHost?.trim()?.takeIf { it.isNotEmpty() }
+        sessionFilter = PeerSessionFilter(
+            localSenderId = senderId,
+            pinnedHost = normalizedTarget,
+            expectedPeerName = expectedPeerName?.trim()?.takeIf { it.isNotEmpty() }
+        )
 
         rxThread = Thread({
             val buf = ByteArray(1500)
@@ -87,12 +173,22 @@ class UdpIntercomClient(
                     if (packet.senderId == senderId) continue
 
                     val srcAddr = dgram.address
+                    val srcIp = srcAddr.hostAddress ?: ""
                     val srcPort = dgram.port
                     val now = SystemClock.elapsedRealtime()
-                    val wasAlive = lastPeerRxMs > 0L && (now - lastPeerRxMs) < 3500L
-                    lastPeerRxMs = now
+                    val wasAlive = sessionFilter.isSessionAlive(now)
 
-                    if (peerAddress == null || peerAddress != srcAddr || peerPort != srcPort) {
+                    val pktPeerName = if (packet.type == PacketType.HELLO || packet.type == PacketType.HELLO_ACK) {
+                        packet.payload.toString(Charsets.UTF_8).trim().ifBlank { null }
+                    } else null
+
+                    if (!sessionFilter.shouldAccept(srcIp, packet.senderId, packet.type, pktPeerName, now)) {
+                        continue
+                    }
+
+                    lastPeerRxMs = sessionFilter.lastPeerRxMs
+
+                    if (packet.type != PacketType.BYE && (peerAddress == null || peerAddress != srcAddr || peerPort != srcPort)) {
                         peerAddress = srcAddr
                         peerPort = srcPort
                     }
@@ -101,25 +197,25 @@ class UdpIntercomClient(
                         PacketType.AUDIO -> {
                             onAudioPacket(packet)
                             if (!wasAlive) {
-                                val resolved = peerName.ifBlank { srcAddr.hostAddress ?: "Peer" }
-                                onPeerUpdate(true, resolved, srcAddr.hostAddress ?: "", rttMs)
+                                val resolved = peerName.ifBlank { srcIp.ifBlank { "Peer" } }
+                                onPeerUpdate(true, resolved, srcIp, rttMs)
                             }
                         }
                         PacketType.MUSIC -> {
                             onMusicPacket(packet)
                             if (!wasAlive) {
-                                val resolved = peerName.ifBlank { srcAddr.hostAddress ?: "Peer" }
-                                onPeerUpdate(true, resolved, srcAddr.hostAddress ?: "", rttMs)
+                                val resolved = peerName.ifBlank { srcIp.ifBlank { "Peer" } }
+                                onPeerUpdate(true, resolved, srcIp, rttMs)
                             }
                         }
                         PacketType.HELLO -> {
-                            peerName = packet.payload.toString(Charsets.UTF_8).ifBlank { srcAddr.hostAddress ?: "Peer" }
+                            peerName = pktPeerName ?: srcIp.ifBlank { "Peer" }
                             sendControlTo(PacketType.HELLO_ACK, localName.toByteArray(Charsets.UTF_8), srcAddr, srcPort)
-                            onPeerUpdate(true, peerName, srcAddr.hostAddress ?: "", rttMs)
+                            onPeerUpdate(true, peerName, srcIp, rttMs)
                         }
                         PacketType.HELLO_ACK -> {
-                            peerName = packet.payload.toString(Charsets.UTF_8).ifBlank { srcAddr.hostAddress ?: "Peer" }
-                            onPeerUpdate(true, peerName, srcAddr.hostAddress ?: "", rttMs)
+                            peerName = pktPeerName ?: srcIp.ifBlank { "Peer" }
+                            onPeerUpdate(true, peerName, srcIp, rttMs)
                         }
                         PacketType.PING -> {
                             sendControl(PacketType.PONG, packet.payload)
@@ -128,17 +224,17 @@ class UdpIntercomClient(
                             if (packet.payload.size >= 8) {
                                 val sent = ByteBuffer.wrap(packet.payload).order(ByteOrder.BIG_ENDIAN).long
                                 rttMs = (now - sent).coerceIn(0L, 9999L).toInt()
-                                onPeerUpdate(true, peerName.ifBlank { srcAddr.hostAddress ?: "Peer" }, srcAddr.hostAddress ?: "", rttMs)
+                                onPeerUpdate(true, peerName.ifBlank { srcIp.ifBlank { "Peer" } }, srcIp, rttMs)
                             }
                         }
                         PacketType.BYE -> {
                             lastPeerRxMs = 0L
                             rttMs = 0
-                            onPeerUpdate(false, peerName, srcAddr.hostAddress ?: "", 0)
+                            onPeerUpdate(false, peerName, srcIp, 0)
                         }
                     }
                 } catch (_: java.net.SocketTimeoutException) {
-                    val alive = lastPeerRxMs > 0L && (SystemClock.elapsedRealtime() - lastPeerRxMs) < 3500L
+                    val alive = sessionFilter.isSessionAlive(SystemClock.elapsedRealtime())
                     onPeerUpdate(alive, peerName, peerAddress?.hostAddress ?: "", if (alive) rttMs else 0)
                 } catch (_: Throwable) {
                     if (!running.get()) break
@@ -147,27 +243,36 @@ class UdpIntercomClient(
         }, "RideCom-UdpRx").apply { start() }
 
         keepAliveThread = Thread({
-            if (!targetHost.isNullOrBlank()) {
+            if (normalizedTarget != null) {
                 try {
-                    peerAddress = InetAddress.getByName(targetHost.trim())
+                    peerAddress = InetAddress.getByName(normalizedTarget)
                 } catch (_: Throwable) {}
             }
             val helloBytes = localName.toByteArray(Charsets.UTF_8)
+            var scanTicks = 0
             while (running.get()) {
-                val alive = lastPeerRxMs > 0L && (SystemClock.elapsedRealtime() - lastPeerRxMs) < 3500L
+                val now = SystemClock.elapsedRealtime()
+                val alive = sessionFilter.isSessionAlive(now)
                 val target = peerAddress
                 if (!alive) {
                     if (target != null) {
                         sendControlTo(PacketType.HELLO, helloBytes, target, peerPort)
                     }
-                    // Zero-Touch Auto-Connect: broadcast HELLO across active Wi-Fi/Hotspot subnet & gateway
-                    for (bcastAddr in discoverBroadcastTargets()) {
-                        sendControlTo(PacketType.HELLO, helloBytes, bcastAddr, bindPort)
+                    // Broadcast HELLO in Auto-Discovery mode, OR in Smart Reconnect mode if the saved IP
+                    // is unreachable (e.g., Android 11+ randomized Hotspot subnet on reboot).
+                    val allowSubnetBroadcast = (normalizedTarget == null) ||
+                        (!sessionFilter.expectedPeerName.isNullOrBlank() && scanTicks >= 2)
+                    if (allowSubnetBroadcast) {
+                        for (bcastAddr in discoverBroadcastTargets()) {
+                            sendControlTo(PacketType.HELLO, helloBytes, bcastAddr, bindPort)
+                        }
                     }
+                    scanTicks++
                 } else if (target != null) {
+                    scanTicks = 0
                     val pingPayload = ByteBuffer.allocate(8)
                         .order(ByteOrder.BIG_ENDIAN)
-                        .putLong(SystemClock.elapsedRealtime())
+                        .putLong(now)
                         .array()
                     sendControl(PacketType.PING, pingPayload)
                 }
@@ -199,15 +304,33 @@ class UdpIntercomClient(
         } catch (_: Throwable) {}
     }
 
-    fun sendMusic(opusPayload: ByteArray, flags: Int) {
+    fun sendMusic(opusPayload: ByteArray, flags: Int, coalesceDuringVoice: Boolean = false) {
         val target = peerAddress ?: return
         val sock = socket ?: return
-        val seq = txMusicSeq.getAndIncrement() and 0xFFFF
         val isEnd = (flags and RideComProtocol.FLAG_TALKSPURT_END) != 0
 
-        val (wirePayload, hasRedundant) = RideComProtocol.packDualFrame(opusPayload, prevMusicOpus)
-        prevMusicOpus = if (isEnd) null else opusPayload
-        val finalFlags = if (hasRedundant) (flags or RideComProtocol.FLAG_FEC_PRESENT) else flags
+        val seq: Int
+        val wirePayload: ByteArray
+        val finalFlags: Int
+
+        synchronized(musicTxLock) {
+            val pending = pendingCoalescedMusic
+            if (coalesceDuringVoice && !isEnd && pending == null) {
+                // Hold odd frame for 20ms so two consecutive music frames travel in 1 UDP packet (25 pps),
+                // halving 2.4 GHz Wi-Fi / BT HFP airtime contention while speaking.
+                txMusicSeq.getAndIncrement()
+                pendingCoalescedMusic = opusPayload
+                return
+            }
+
+            seq = txMusicSeq.getAndIncrement() and 0xFFFF
+            val prevForPack = pending ?: prevMusicOpus
+            pendingCoalescedMusic = null
+            val (packed, hasRedundant) = RideComProtocol.packDualFrame(opusPayload, prevForPack)
+            prevMusicOpus = if (isEnd) null else opusPayload
+            wirePayload = packed
+            finalFlags = if (hasRedundant) (flags or RideComProtocol.FLAG_FEC_PRESENT) else flags
+        }
 
         val packet = RideComPacket(
             type = PacketType.MUSIC,
@@ -242,6 +365,9 @@ class UdpIntercomClient(
 
     private fun discoverBroadcastTargets(): List<InetAddress> {
         val targets = LinkedHashSet<InetAddress>()
+        realGatewayIp?.let { gw ->
+            try { targets.add(InetAddress.getByName(gw)) } catch (_: Throwable) {}
+        }
         try {
             val ifaces = NetworkInterface.getNetworkInterfaces() ?: return emptyList()
             for (iface in ifaces) {
@@ -297,6 +423,8 @@ class UdpIntercomClient(
         socket = null
         prevVoiceOpus = null
         prevMusicOpus = null
+        synchronized(musicTxLock) { pendingCoalescedMusic = null }
+        sessionFilter.reset()
         keepAliveThread?.interrupt()
 
         val closeJob = Thread({

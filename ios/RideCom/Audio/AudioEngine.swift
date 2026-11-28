@@ -26,6 +26,8 @@ final class AudioEngine {
     private var renderOffset: Int = RideComProtocol.frameSamples
 
     private var isRunning = false
+    private var wasInterrupted = false
+    private var recoveryWorkItem: DispatchWorkItem?
     private(set) var preferBluetooth = true
     private(set) var enableHardwareVp = false
     private(set) var currentRoute: AudioRouteKind = .speaker
@@ -104,6 +106,9 @@ final class AudioEngine {
     func stop() {
         guard isRunning else { return }
         isRunning = false
+        wasInterrupted = false
+        recoveryWorkItem?.cancel()
+        recoveryWorkItem = nil
 
         NotificationCenter.default.removeObserver(self)
 
@@ -299,6 +304,12 @@ final class AudioEngine {
             name: AVAudioSession.routeChangeNotification,
             object: AVAudioSession.sharedInstance()
         )
+        nc.addObserver(
+            self,
+            selector: #selector(handleMediaServicesReset(_:)),
+            name: AVAudioSession.mediaServicesWereResetNotification,
+            object: AVAudioSession.sharedInstance()
+        )
     }
 
     @objc private func handleInterruption(_ notification: Notification) {
@@ -306,16 +317,57 @@ final class AudioEngine {
               let typeVal = info[AVAudioSessionInterruptionTypeKey] as? UInt,
               let type = AVAudioSession.InterruptionType(rawValue: typeVal) else { return }
 
-        if type == .ended {
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self, self.isRunning else { return }
-                try? self.configureSession(preferBluetooth: self.preferBluetooth)
-                if !self.engine.isRunning {
-                    try? self.startEngineGraph()
-                }
-                self.updateRouteState()
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.isRunning else { return }
+            switch type {
+            case .began:
+                self.wasInterrupted = true
+                self.recoveryWorkItem?.cancel()
+                self.recoveryWorkItem = nil
+                self.engine.inputNode.removeTap(onBus: 0)
+                self.engine.pause()
+            case .ended:
+                self.wasInterrupted = false
+                // CallKit / Siri often holds the audio session for 250-600ms after ending on lock screen.
+                // Retry with progressive backoff until AVAudioEngine is cleanly running again.
+                self.scheduleAudioRecovery(delays: [0.3, 1.0, 2.5], fullReset: false)
+            @unknown default:
+                break
             }
         }
+    }
+
+    @objc private func handleMediaServicesReset(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.isRunning else { return }
+            self.scheduleAudioRecovery(delays: [0.25, 1.0, 2.5], fullReset: true)
+        }
+    }
+
+    private func scheduleAudioRecovery(delays: [TimeInterval], fullReset: Bool, index: Int = 0) {
+        recoveryWorkItem?.cancel()
+        guard index < delays.count else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.isRunning, !self.wasInterrupted else { return }
+            do {
+                if fullReset {
+                    self.engine.inputNode.removeTap(onBus: 0)
+                    self.engine.stop()
+                    self.engine.reset()
+                }
+                try self.configureSession(preferBluetooth: self.preferBluetooth)
+                if !self.engine.isRunning {
+                    self.engine.inputNode.removeTap(onBus: 0)
+                    self.engine.stop()
+                    try self.startEngineGraph()
+                }
+                self.updateRouteState()
+            } catch {
+                self.scheduleAudioRecovery(delays: delays, fullReset: fullReset, index: index + 1)
+            }
+        }
+        recoveryWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delays[index], execute: work)
     }
 
     @objc private func handleRouteChange(_ notification: Notification) {

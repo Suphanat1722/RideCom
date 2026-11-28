@@ -227,7 +227,14 @@ Java_com_ridecom_audio_WindDsp_nativeProcess(
 
     env->ReleaseShortArrayElements(pcmArray, pcm, 0);
 
-    if (statsOut != nullptr && env->GetArrayLength(statsOut) >= 2) {
+    if (statsOut != nullptr && env->GetArrayLength(statsOut) >= 3) {
+        jfloat stats[3] = {
+            dsp->lastSpeechBandDb(),
+            dsp->lastNoiseFloorDb(),
+            dsp->lastSpeechConfidence()
+        };
+        env->SetFloatArrayRegion(statsOut, 0, 3, stats);
+    } else if (statsOut != nullptr && env->GetArrayLength(statsOut) >= 2) {
         jfloat stats[2] = { dsp->lastSpeechBandDb(), dsp->lastNoiseFloorDb() };
         env->SetFloatArrayRegion(statsOut, 0, 2, stats);
     }

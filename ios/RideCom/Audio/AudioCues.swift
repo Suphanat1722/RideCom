@@ -95,4 +95,14 @@ final class AudioCueMixer {
             dst[idx] *= gain
         }
     }
+
+    static func applyFade(_ samples: inout [Float], fadeIn: Bool) {
+        let len = samples.count
+        let ramp = min(32, len)
+        for i in 0..<ramp {
+            let gain = fadeIn ? (Float(i) / Float(ramp)) : (1.0 - Float(i) / Float(ramp))
+            let idx = fadeIn ? i : (len - ramp + i)
+            samples[idx] *= gain
+        }
+    }
 }

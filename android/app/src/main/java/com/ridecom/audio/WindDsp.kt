@@ -18,11 +18,13 @@ enum class WindMode(val code: Int, val label: String, val shortLabel: String) {
 class WindDsp(initialMode: WindMode = WindMode.CRUISE) {
     private val lock = Any()
     private var handle: Long = nativeCreate(initialMode.code)
-    private val statsBuf = FloatArray(2)
+    private val statsBuf = FloatArray(3)
 
     @Volatile var lastFilteredDb: Float = -90f
         private set
-    @Volatile var lastNoiseFloorDb: Float = -62f
+    @Volatile var lastNoiseFloorDb: Float = -52f
+        private set
+    @Volatile var lastSpeechConfidence: Float = 0f
         private set
 
     fun setMode(mode: WindMode) {
@@ -39,6 +41,7 @@ class WindDsp(initialMode: WindMode = WindMode.CRUISE) {
             nativeProcess(handle, pcm, statsBuf)
             lastFilteredDb = statsBuf[0]
             lastNoiseFloorDb = statsBuf[1]
+            lastSpeechConfidence = statsBuf[2]
         }
     }
 

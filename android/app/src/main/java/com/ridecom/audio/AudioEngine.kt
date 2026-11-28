@@ -97,8 +97,8 @@ class AudioEngine(private val context: Context) {
         } catch (_: Throwable) {}
         try {
             if (AutomaticGainControl.isAvailable()) {
-                // Disable OEM AGC when WindDsp is active so fan wind doesn't pump or duck mic gain
-                agc = AutomaticGainControl.create(sessionId)?.apply { enabled = enableHardwareNs }
+                // Always keep OEM AGC disabled so street/red-light noise is never pumped up during silence
+                agc = AutomaticGainControl.create(sessionId)?.apply { enabled = false }
             }
         } catch (_: Throwable) {}
 
@@ -252,7 +252,7 @@ class AudioEngine(private val context: Context) {
     fun setHardwareNoiseSuppressor(enabled: Boolean) {
         enableHardwareNs = enabled
         try { ns?.enabled = enabled } catch (_: Throwable) {}
-        try { agc?.enabled = enabled } catch (_: Throwable) {}
+        try { agc?.enabled = false } catch (_: Throwable) {}
     }
 
     fun switchRoute(useBluetooth: Boolean): AudioRoute {

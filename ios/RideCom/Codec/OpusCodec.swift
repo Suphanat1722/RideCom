@@ -14,8 +14,7 @@ final class OpusCodec {
     private let decodeLock = NSLock()
 
     private var encodeScratch = [UInt8](repeating: 0, count: 1276)
-    private let decodedPcmBuffer: AVAudioPCMBuffer
-    private let silencePcmBuffer: AVAudioPCMBuffer
+    private let silenceSamples = [Float](repeating: 0, count: RideComProtocol.frameSamples)
     private var baseBitrateBps: Int32
     private var isMusicMode: Bool = false
 
@@ -53,16 +52,6 @@ final class OpusCodec {
             throw NSError(domain: "RideCom.OpusCodec", code: Int(decErr), userInfo: [NSLocalizedDescriptionKey: "Failed to create Opus decoder"])
         }
         self.decoder = dec
-
-        let frameCap = AVAudioFrameCount(RideComProtocol.frameSamples)
-        self.decodedPcmBuffer = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frameCap)!
-        self.decodedPcmBuffer.frameLength = frameCap
-
-        self.silencePcmBuffer = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frameCap)!
-        self.silencePcmBuffer.frameLength = frameCap
-        if let ch = self.silencePcmBuffer.floatChannelData?[0] {
-            ch.initialize(repeating: 0, count: RideComProtocol.frameSamples)
-        }
     }
 
     deinit {
@@ -107,59 +96,91 @@ final class OpusCodec {
         return Data(bytes: encodeScratch, count: Int(encodedBytes))
     }
 
-    func decode(_ packet: Data) -> AVAudioPCMBuffer? {
-        decodeInternal(packet: packet, decodeFec: false)
-    }
-
-    func decodeFec(_ nextPacket: Data) -> AVAudioPCMBuffer? {
-        decodeInternal(packet: nextPacket, decodeFec: true)
-    }
-
-    func decodePlc() -> AVAudioPCMBuffer? {
-        decodeInternal(packet: nil, decodeFec: false)
-    }
-
-    private func decodeInternal(packet: Data?, decodeFec: Bool) -> AVAudioPCMBuffer? {
-        decodeLock.lock()
-        defer { decodeLock.unlock() }
-        guard let outPtr = decodedPcmBuffer.floatChannelData?[0] else { return nil }
-
-        let decodedSamples: Int32
-        if let pkt = packet, !pkt.isEmpty {
-            decodedSamples = pkt.withUnsafeBytes { raw -> Int32 in
-                let ptr = raw.bindMemory(to: UInt8.self).baseAddress
-                return opus_decode_float(
-                    decoder,
-                    ptr,
-                    Int32(pkt.count),
-                    outPtr,
+    func encode(samples: [Float]) -> Data? {
+        encodeLock.lock()
+        defer { encodeLock.unlock() }
+        guard samples.count >= RideComProtocol.frameSamples else { return nil }
+        let encodedBytes = samples.withUnsafeBufferPointer { inBuf -> Int32 in
+            encodeScratch.withUnsafeMutableBufferPointer { outBuf -> Int32 in
+                opus_encode_float(
+                    encoder,
+                    inBuf.baseAddress!,
                     Int32(RideComProtocol.frameSamples),
-                    decodeFec ? 1 : 0
+                    outBuf.baseAddress!,
+                    Int32(outBuf.count)
                 )
             }
-        } else {
-            decodedSamples = opus_decode_float(
-                decoder,
-                nil,
-                0,
-                outPtr,
-                Int32(RideComProtocol.frameSamples),
-                0
-            )
+        }
+        guard encodedBytes > 0 else { return nil }
+        return Data(bytes: encodeScratch, count: Int(encodedBytes))
+    }
+
+    func encodeSilence() -> Data? {
+        encode(samples: silenceSamples)
+    }
+
+    func decode(_ packet: Data, into outSamples: inout [Float]) -> Bool {
+        decodeInternal(packet: packet, decodeFec: false, into: &outSamples)
+    }
+
+    func decodeFec(_ nextPacket: Data, into outSamples: inout [Float]) -> Bool {
+        decodeInternal(packet: nextPacket, decodeFec: true, into: &outSamples)
+    }
+
+    func decodePlc(into outSamples: inout [Float]) -> Bool {
+        decodeInternal(packet: nil, decodeFec: false, into: &outSamples)
+    }
+
+    private func decodeInternal(packet: Data?, decodeFec: Bool, into outSamples: inout [Float]) -> Bool {
+        decodeLock.lock()
+        defer { decodeLock.unlock() }
+        if outSamples.count < RideComProtocol.frameSamples {
+            outSamples = [Float](repeating: 0, count: RideComProtocol.frameSamples)
         }
 
-        guard decodedSamples > 0 else { return nil }
-        decodedPcmBuffer.frameLength = AVAudioFrameCount(min(Int(decodedSamples), RideComProtocol.frameSamples))
-        return decodedPcmBuffer
+        let decodedSamples: Int32 = outSamples.withUnsafeMutableBufferPointer { outBuf in
+            guard let outPtr = outBuf.baseAddress else { return -1 }
+            if let pkt = packet, !pkt.isEmpty {
+                return pkt.withUnsafeBytes { raw -> Int32 in
+                    let ptr = raw.bindMemory(to: UInt8.self).baseAddress
+                    return opus_decode_float(
+                        decoder,
+                        ptr,
+                        Int32(pkt.count),
+                        outPtr,
+                        Int32(RideComProtocol.frameSamples),
+                        decodeFec ? 1 : 0
+                    )
+                }
+            } else {
+                return opus_decode_float(
+                    decoder,
+                    nil,
+                    0,
+                    outPtr,
+                    Int32(RideComProtocol.frameSamples),
+                    0
+                )
+            }
+        }
+
+        guard decodedSamples > 0 else { return false }
+        let n = min(Int(decodedSamples), RideComProtocol.frameSamples)
+        if n < outSamples.count {
+            for i in n..<outSamples.count {
+                outSamples[i] = 0
+            }
+        }
+        return true
     }
 
     func makeSilenceBuffer() -> AVAudioPCMBuffer {
-        if let ch = silencePcmBuffer.floatChannelData?[0] {
-            for i in 0..<RideComProtocol.frameSamples {
-                ch[i] = 0
-            }
+        let frameCap = AVAudioFrameCount(RideComProtocol.frameSamples)
+        let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCap)!
+        buf.frameLength = frameCap
+        if let ch = buf.floatChannelData?[0] {
+            ch.initialize(repeating: 0, count: RideComProtocol.frameSamples)
         }
-        silencePcmBuffer.frameLength = AVAudioFrameCount(RideComProtocol.frameSamples)
-        return silencePcmBuffer
+        return buf
     }
 }
