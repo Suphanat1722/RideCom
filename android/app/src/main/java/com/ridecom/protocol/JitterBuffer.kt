@@ -138,7 +138,7 @@ class JitterBuffer(
         }
 
         // Gentle catch-up: skip only 1 frame at a time if buffer grows too deep
-        val maxAllowedDepth = if (isMusicStream) 28 else (currentTargetFrames + 6).coerceAtMost(14)
+        val maxAllowedDepth = if (isMusicStream) 28 else (currentTargetFrames + 8).coerceAtMost(18)
         if (bufferedDepth > maxAllowedDepth) {
             slots[nextReadSeq % capacity] = null
             nextReadSeq = (nextReadSeq + 1) and 0xFFFF
@@ -156,8 +156,8 @@ class JitterBuffer(
             totalExpected++
             if (preset.adaptive && !isMusicStream) {
                 stableReads++
-                // Shrink after 3 seconds (150 frames) of 0-loss stability, never below 40ms (2 frames)
-                if (stableReads >= 150 && currentTargetFrames > 2) {
+                // Shrink after 2.4 seconds (120 frames) of 0-loss stability, never below 40ms (2 frames)
+                if (stableReads >= 120 && currentTargetFrames > 2) {
                     currentTargetFrames--
                     stableReads = 0
                 }
@@ -173,8 +173,8 @@ class JitterBuffer(
         consecutiveMissing++
         if (!newerPacketsQueued) {
             // We are at the tail of the stream: could be talkspurt end (VOX closed) or jitter delay.
-            // Hold loss accounting until a subsequent packet actually arrives.
-            val rearmMissingLimit = if (isMusicStream) 25 else 6
+            // Hold 220ms (11 frames) for voice so YouTube/Hotspot bursts do not wipe mid-sentence buffers.
+            val rearmMissingLimit = if (isMusicStream) 25 else 11
             if (consecutiveMissing >= rearmMissingLimit) {
                 rearmForNextTalkspurt()
                 return PopResult.Buffering
@@ -191,7 +191,7 @@ class JitterBuffer(
         totalExpected++
         totalLost++
         stableReads = 0
-        if (preset.adaptive && !isMusicStream && currentTargetFrames < 5) {
+        if (preset.adaptive && !isMusicStream && currentTargetFrames < 9) {
             currentTargetFrames++
         }
 
@@ -207,12 +207,14 @@ class JitterBuffer(
     }
 
     private fun commitPendingLoss() {
-        totalExpected += pendingLost
-        totalLost += pendingLost
+        val lostBurst = pendingLost
+        totalExpected += lostBurst
+        totalLost += lostBurst
         pendingLost = 0
         stableReads = 0
-        if (preset.adaptive && !isMusicStream && currentTargetFrames < 5) {
-            currentTargetFrames++
+        if (preset.adaptive && !isMusicStream && currentTargetFrames < 9) {
+            val step = if (lostBurst >= 3) 2 else 1
+            currentTargetFrames = (currentTargetFrames + step).coerceAtMost(9)
         }
     }
 

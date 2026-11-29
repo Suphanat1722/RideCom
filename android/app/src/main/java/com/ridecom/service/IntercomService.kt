@@ -333,6 +333,11 @@ class IntercomService : Service() {
                     pushUnpackedToBuffer(packet, musicJitterBuffer)
                 },
                 onPeerUpdate = { connected, name, ip, rtt ->
+                    if (connected) {
+                        releaseMulticastLockOnly()
+                    } else if (_state.value.active) {
+                        acquireMulticastLockIfNeeded()
+                    }
                     if (connected && !wasPeerConnected) {
                         wasPeerConnected = true
                         cueMixer.play(CueTone.CONNECTED)
@@ -849,15 +854,10 @@ class IntercomService : Service() {
                 setReferenceCounted(false)
                 acquire()
             }
-        try {
-            multicastLock = wm.createMulticastLock("RideCom::IntercomBroadcastLock").apply {
-                setReferenceCounted(false)
-                acquire()
-            }
-        } catch (_: Throwable) {}
+        acquireMulticastLockIfNeeded()
 
-        // Hold an active Wi-Fi NetworkRequest and bind intercom UDP traffic to Wi-Fi so screen-off Doze
-        // or Cellular Data (4G/5G) never hijacks or sleeps the iPhone Personal Hotspot link.
+        // Passively observe Wi-Fi availability and bind RideCom's UDP socket to Wi-Fi without calling
+        // requestNetwork (which can trigger Android to drop/re-associate the iPhone Hotspot link).
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             activeWifiNetwork = cm.allNetworks.firstOrNull { net ->
@@ -865,7 +865,6 @@ class IntercomService : Service() {
             }
             val req = NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .build()
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
@@ -883,8 +882,29 @@ class IntercomService : Service() {
                 }
             }
             wifiNetworkCallback = cb
-            cm.requestNetwork(req, cb)
+            cm.registerNetworkCallback(req, cb)
         } catch (_: Throwable) {}
+    }
+
+    private fun acquireMulticastLockIfNeeded() {
+        try {
+            if (multicastLock?.isHeld == true) return
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val lock = multicastLock ?: wm.createMulticastLock("RideCom::IntercomBroadcastLock").apply {
+                setReferenceCounted(false)
+            }
+            lock.acquire()
+            multicastLock = lock
+        } catch (_: Throwable) {}
+    }
+
+    private fun releaseMulticastLockOnly() {
+        try {
+            if (multicastLock?.isHeld == true) {
+                multicastLock?.release()
+            }
+        } catch (_: Throwable) {}
+        multicastLock = null
     }
 
     private fun releaseLocks() {

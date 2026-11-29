@@ -88,10 +88,12 @@ final class IntercomController: ObservableObject {
     private var voiceCodec: OpusCodec?
     private var musicCodec: OpusCodec?
     private var udpManager: UdpIntercomManager?
+    private let voiceTxQueue = DispatchQueue(label: "com.ridecom.voice.tx", qos: .userInteractive)
     private let musicTxQueue = DispatchQueue(label: "com.ridecom.music.tx", qos: .userInteractive)
 
     private let stateLock = NSLock()
     private var txMuted = false
+    private var pendingVoiceFrames = 0
     private var txPttMode = false
     private var txPttPressed = false
     private var txWindMode: WindMode = .cruise
@@ -210,6 +212,7 @@ final class IntercomController: ObservableObject {
             voicePreRollWrite = 0
             wasTransmittingVoice = false
             wasTransmittingMusic = false
+            pendingVoiceFrames = 0
             consecutiveVoicePlc = 0
             consecutiveMusicPlc = 0
             wasPeerConnected = false
@@ -288,6 +291,7 @@ final class IntercomController: ObservableObject {
             peerIp = targetIp ?? ""
             peerConnected = false
             active = true
+            discovery.stop()
         } catch {
             stop()
             errorMessage = error.localizedDescription
@@ -311,6 +315,7 @@ final class IntercomController: ObservableObject {
         localSpeakingForDuck = false
         wasTransmittingVoice = false
         wasTransmittingMusic = false
+        pendingVoiceFrames = 0
         consecutiveVoicePlc = 0
         consecutiveMusicPlc = 0
         stateLock.unlock()
@@ -325,6 +330,7 @@ final class IntercomController: ObservableObject {
         musicPlaying = false
         musicTrackTitle = ""
         remoteMusicPlaying = false
+        discovery.start(deviceName: deviceName)
     }
 
     func toggleMute() {
@@ -382,6 +388,32 @@ final class IntercomController: ObservableObject {
     }
 
     private func handleCapture(_ buffer: AVAudioPCMBuffer) {
+        guard let ch = buffer.floatChannelData?[0] else { return }
+        let n = min(Int(buffer.frameLength), RideComProtocol.frameSamples)
+        guard n == RideComProtocol.frameSamples else { return }
+
+        stateLock.lock()
+        if pendingVoiceFrames >= 6 {
+            stateLock.unlock()
+            return
+        }
+        pendingVoiceFrames += 1
+        stateLock.unlock()
+
+        let captured = Array(UnsafeBufferPointer(start: ch, count: RideComProtocol.frameSamples))
+        voiceTxQueue.async { [weak self] in
+            self?.processCapturedVoiceFrame(captured)
+        }
+    }
+
+    private func processCapturedVoiceFrame(_ samples: [Float]) {
+        defer {
+            stateLock.lock()
+            if pendingVoiceFrames > 0 { pendingVoiceFrames -= 1 }
+            stateLock.unlock()
+        }
+
+        var working = samples
         let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
         stateLock.lock()
         let isMuted = txMuted
@@ -394,7 +426,7 @@ final class IntercomController: ObservableObject {
         stateLock.unlock()
 
         // 1. Run Motorcycle Wind & Traffic Noise Suppressor DSP
-        windDsp.processInPlace(buffer)
+        windDsp.processInPlace(&working)
         let filteredDb = windDsp.lastFilteredDb
         let floorDb = windDsp.lastNoiseFloorDb
         let speechConf = windDsp.lastSpeechConfidence
@@ -424,7 +456,7 @@ final class IntercomController: ObservableObject {
         localSpeakingForDuck = speakingForDuck
         stateLock.unlock()
 
-        // 3. Transmit Voice Stream (PacketType.audio) with 3-frame (60ms) Pre-Roll + progressive ramp
+        // 3. Transmit Voice Stream (PacketType.audio) on dedicated voiceTxQueue
         if let vCodec = voiceCodec {
             var flags: UInt8 = RideComProtocol.flagVoiceActive
             if isPttMode && isPttHeld {
@@ -461,7 +493,7 @@ final class IntercomController: ObservableObject {
                         }
                     }
                 }
-                if let opus = vCodec.encode(buffer) {
+                if let opus = vCodec.encode(samples: working) {
                     udpManager?.sendAudio(opusPayload: opus, flags: flags)
                 }
             } else {
@@ -474,15 +506,13 @@ final class IntercomController: ObservableObject {
                         udpManager?.sendAudio(opusPayload: opus, flags: RideComProtocol.flagTalkspurtEnd)
                     }
                 }
-                if let ch = buffer.floatChannelData?[0] {
-                    stateLock.lock()
-                    for i in 0..<RideComProtocol.frameSamples {
-                        voicePreRoll[voicePreRollWrite][i] = ch[i]
-                    }
-                    voicePreRollWrite = (voicePreRollWrite + 1) % 3
-                    if voicePreRollCount < 3 { voicePreRollCount += 1 }
-                    stateLock.unlock()
+                stateLock.lock()
+                for i in 0..<RideComProtocol.frameSamples {
+                    voicePreRoll[voicePreRollWrite][i] = working[i]
                 }
+                voicePreRollWrite = (voicePreRollWrite + 1) % 3
+                if voicePreRollCount < 3 { voicePreRollCount += 1 }
+                stateLock.unlock()
             }
         }
 

@@ -449,4 +449,73 @@ class RideComProtocolTest {
         assertEquals((0 until 22).toList(), played)
         assertEquals(0L, jb.totalLost)
     }
+
+    @Test
+    fun voiceAutoJitterBufferSurvives160msYoutubeHotspotStallAndAdaptsUp() {
+        val jb = JitterBuffer(JitterPreset.AUTO)
+        assertEquals(60, jb.currentBufferMs())
+
+        // Initial 4-frame voice burst opens buffer (60ms -> 3 frames)
+        for (s in 0 until 4) {
+            jb.push(s, byteArrayOf((s + 1).toByte()), RideComProtocol.FLAG_VOICE_ACTIVE)
+        }
+        for (s in 0 until 4) {
+            val res = jb.pop()
+            assertTrue("Expected Frame at $s", res is PopResult.Frame)
+        }
+
+        // Simulate 160ms (8 frames) YouTube/browser downlink stall mid-sentence: must NOT wipe/rearm (limit is 220ms)
+        for (missingIdx in 4 until 12) {
+            val res = jb.pop()
+            assertEquals("Expected Missing (PLC) during 160ms stall at seq=$missingIdx", PopResult.Missing, res)
+        }
+
+        // Delayed Hotspot burst arrives all at once (frames 12..19)
+        for (s in 12 until 20) {
+            jb.push(s, byteArrayOf((s + 1).toByte()), RideComProtocol.FLAG_VOICE_ACTIVE)
+        }
+        assertTrue(
+            "Expected AUTO voice buffer to adapt above 60ms after 160ms Hotspot stall, got ${jb.currentBufferMs()}ms",
+            jb.currentBufferMs() > 60
+        )
+
+        val playedBurst = ArrayList<Int>()
+        for (tick in 12 until 20) {
+            val res = jb.pop()
+            assertTrue("Expected Frame at $tick after burst arrival, got $res", res is PopResult.Frame)
+            playedBurst.add((res as PopResult.Frame).payload[0].toInt() and 0xFF)
+        }
+        assertEquals((13..20).toList(), playedBurst)
+    }
+
+    @Test
+    fun threeFrameVoiceRedundancyRecoversTwoConsecutiveDroppedPackets() {
+        val jb = JitterBuffer(JitterPreset.AUTO)
+        val frames = (0 until 8).map { byteArrayOf((it + 10).toByte()) }
+        val history = ArrayDeque<ByteArray>(3)
+
+        for (seq in frames.indices) {
+            if (history.size >= 3) history.removeLast()
+            history.addFirst(frames[seq])
+            val (wire, isMulti) = RideComProtocol.packMultiFrame(history.toList())
+            val flags = RideComProtocol.FLAG_VOICE_ACTIVE or if (isMulti) RideComProtocol.FLAG_MULTI_FRAME else 0
+
+            // Drop 2 consecutive voice UDP packets (seq 3 and seq 4 = 40ms loss)
+            if (seq == 3 || seq == 4) continue
+
+            val unpacked = RideComProtocol.unpackFrames(wire, flags)
+            for (i in unpacked.size - 1 downTo 0) {
+                val fSeq = (seq - i) and 0xFFFF
+                val fFlags = if (i > 0) (flags and RideComProtocol.FLAG_TALKSPURT_END.inv()) else flags
+                jb.push(fSeq, unpacked[i], fFlags)
+            }
+        }
+
+        for (i in frames.indices) {
+            val res = jb.pop()
+            assertTrue("Expected recovered Frame at $i but got $res", res is PopResult.Frame)
+            assertArrayEquals(frames[i], (res as PopResult.Frame).payload)
+        }
+        assertEquals(0L, jb.totalLost)
+    }
 }

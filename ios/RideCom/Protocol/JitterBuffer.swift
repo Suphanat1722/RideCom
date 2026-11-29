@@ -156,7 +156,7 @@ final class JitterBuffer {
             }
         }
 
-        let maxAllowedDepth = isMusicStream ? 28 : min(currentTargetFrames + 6, 14)
+        let maxAllowedDepth = isMusicStream ? 28 : min(currentTargetFrames + 8, 18)
         if bufferedDepth > maxAllowedDepth {
             slots[nextReadSeq % capacity] = nil
             nextReadSeq = (nextReadSeq + 1) & 0xFFFF
@@ -173,7 +173,7 @@ final class JitterBuffer {
             totalExpected += 1
             if preset.isAdaptive && !isMusicStream {
                 stableReads += 1
-                if stableReads >= 150 && currentTargetFrames > 2 {
+                if stableReads >= 120 && currentTargetFrames > 2 {
                     currentTargetFrames -= 1
                     stableReads = 0
                 }
@@ -188,7 +188,7 @@ final class JitterBuffer {
         let newerPacketsQueued = seqDiff(highestSeenSeq, nextReadSeq) > 0
         consecutiveMissing += 1
         if !newerPacketsQueued {
-            let rearmMissingLimit = isMusicStream ? 25 : 6
+            let rearmMissingLimit = isMusicStream ? 25 : 11
             if consecutiveMissing >= rearmMissingLimit {
                 rearmUnlocked()
                 return .buffering
@@ -204,7 +204,7 @@ final class JitterBuffer {
         totalExpected += 1
         totalLost += 1
         stableReads = 0
-        if preset.isAdaptive && !isMusicStream && currentTargetFrames < 5 {
+        if preset.isAdaptive && !isMusicStream && currentTargetFrames < 9 {
             currentTargetFrames += 1
         }
 
@@ -219,12 +219,14 @@ final class JitterBuffer {
     }
 
     private func commitPendingLossUnlocked() {
-        totalExpected += Int64(pendingLost)
-        totalLost += Int64(pendingLost)
+        let lostBurst = pendingLost
+        totalExpected += Int64(lostBurst)
+        totalLost += Int64(lostBurst)
         pendingLost = 0
         stableReads = 0
-        if preset.isAdaptive && !isMusicStream && currentTargetFrames < 5 {
-            currentTargetFrames += 1
+        if preset.isAdaptive && !isMusicStream && currentTargetFrames < 9 {
+            let step = lostBurst >= 3 ? 2 : 1
+            currentTargetFrames = min(currentTargetFrames + step, 9)
         }
     }
 

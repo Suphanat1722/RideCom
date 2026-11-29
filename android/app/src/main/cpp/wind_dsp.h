@@ -243,12 +243,12 @@ private:
             }
         }
 
-        const bool closedVowelChunk = (currentInputBandDb_ >= -25.5f &&
-                                       lastSubToFiltRatio_ < 2.4f &&
-                                       currentMacroSnrDb_ >= 12.0f &&
-                                       currentPitchCorr_ >= 0.52f &&
+        const bool closedVowelChunk = (currentInputBandDb_ >= -28.0f &&
+                                       lastSubToFiltRatio_ < 28.0f &&
+                                       currentMacroSnrDb_ >= 9.5f &&
+                                       currentPitchCorr_ >= 0.48f &&
                                        maxSmoothPeaks_ >= 2 &&
-                                       maxHopSnr_ >= 5.5f);
+                                       maxHopSnr_ >= 4.2f);
         const float pitchScore = std::clamp((currentPitchCorr_ - 0.41f) / 0.26f, 0.0f, 1.0f);
         const float peakScore = std::clamp((static_cast<float>(maxSmoothPeaks_) - 1.0f) / 2.5f, 0.0f, 1.0f);
         const float snrScore = std::clamp((maxHopSnr_ - 2.0f) / 3.5f, 0.0f, 1.0f);
@@ -267,8 +267,8 @@ private:
         float speechConf = smoothedSpeechConf_;
         const bool isSpeech = (speechConf >= 0.44f) || (speechHoldHops_ > 0);
 
-        const float targetGain = isSpeech ? 1.0f : 0.18f;
-        const float gainAlpha = (targetGain > smoothedOutGain_) ? 0.065f : 0.008f;
+        const float targetGain = isSpeech ? 1.0f : 0.34f;
+        const float gainAlpha = (targetGain > smoothedOutGain_) ? 0.12f : 0.006f;
 
         for (int i = 0; i < n; ++i) {
             smoothedOutGain_ += (targetGain - smoothedOutGain_) * gainAlpha;
@@ -326,8 +326,8 @@ private:
         }
 
         // Preserve VOX sustain across brief mid-word consonants without false-opening idle wind
-        if (speechHoldHops_ > 8 && speechConf < 0.30f) {
-            speechConf = 0.30f;
+        if (speechHoldHops_ > 8 && speechConf < 0.32f) {
+            speechConf = 0.32f;
         }
 
         lastSpeechBandDb_ = inputBandDb;
@@ -341,15 +341,15 @@ private:
             hpf1_.setHighPass(kSampleRate, 110.0, 0.70710678);
             lpf_.setLowPass(kSampleRate, 5800.0, 0.70710678);
         } else if (mode_ == WindMode::CRUISE) {
-            hpf1_.setHighPass(kSampleRate, 215.0, q1);
-            hpf2_.setHighPass(kSampleRate, 215.0, q2);
-            presence_.setPeakingEq(kSampleRate, 3300.0, 0.85, -2.8);
-            lpf_.setLowPass(kSampleRate, 4600.0, 0.70710678);
+            hpf1_.setHighPass(kSampleRate, 205.0, q1);
+            hpf2_.setHighPass(kSampleRate, 205.0, q2);
+            presence_.setPeakingEq(kSampleRate, 3400.0, 0.85, -1.2);
+            lpf_.setLowPass(kSampleRate, 5000.0, 0.70710678);
         } else {
-            hpf1_.setHighPass(kSampleRate, 255.0, q1);
-            hpf2_.setHighPass(kSampleRate, 255.0, q2);
-            presence_.setPeakingEq(kSampleRate, 3200.0, 0.85, -3.8);
-            lpf_.setLowPass(kSampleRate, 4200.0, 0.70710678);
+            hpf1_.setHighPass(kSampleRate, 245.0, q1);
+            hpf2_.setHighPass(kSampleRate, 245.0, q2);
+            presence_.setPeakingEq(kSampleRate, 3300.0, 0.85, -2.2);
+            lpf_.setLowPass(kSampleRate, 4500.0, 0.70710678);
         }
     }
 
@@ -424,27 +424,27 @@ private:
         if (hiToLow > maxHiToLow_) maxHiToLow_ = hiToLow;
         if (smoothPeaks > maxSmoothPeaks_) maxSmoothPeaks_ = smoothPeaks;
 
-        const bool closedVowelVoice = (currentInputBandDb_ >= -25.5f &&
-                                       lastSubToFiltRatio_ < 2.4f &&
-                                       currentMacroSnrDb_ >= 12.0f &&
-                                       currentPitchCorr_ >= 0.52f &&
+        const bool closedVowelVoice = (currentInputBandDb_ >= -28.0f &&
+                                       lastSubToFiltRatio_ < 28.0f &&
+                                       currentMacroSnrDb_ >= 9.5f &&
+                                       currentPitchCorr_ >= 0.48f &&
                                        smoothPeaks >= 2 &&
-                                       hiSnr >= 5.5f);
-        const float reqHiSnr = (lastSubToFiltRatio_ > 10.0f) ? 3.5f : 2.5f;
+                                       hiSnr >= 4.2f);
+        const float reqHiSnr = (lastSubToFiltRatio_ > 18.0f) ? 3.0f : 2.2f;
         const bool rawHopSpeech = (currentSignalPresent_ && initHops_ >= 4 &&
-                                   ((currentPitchCorr_ >= 0.46f && smoothPeaks >= 2 &&
-                                     hiSnr >= reqHiSnr && hiToLow >= 0.18f) ||
+                                   ((currentPitchCorr_ >= 0.42f && smoothPeaks >= 2 &&
+                                     hiSnr >= reqHiSnr && hiToLow >= 0.13f) ||
                                     closedVowelVoice));
         if (rawHopSpeech) {
-            speechHoldHops_ = 20; // 160ms hold
+            speechHoldHops_ = 30; // 240ms hold
         } else if (speechHoldHops_ > 0) {
             speechHoldHops_--;
         }
         const bool inSpeechState = (speechHoldHops_ > 0);
 
-        const float spMin = (mode_ == WindMode::OFF) ? 0.35f : ((mode_ == WindMode::HIGHWAY) ? 0.12f : 0.16f);
+        const float spMin = (mode_ == WindMode::OFF) ? 0.35f : ((mode_ == WindMode::HIGHWAY) ? 0.16f : 0.22f);
         const float nsMin = (mode_ == WindMode::OFF) ? 0.20f : ((mode_ == WindMode::HIGHWAY) ? 0.025f : 0.04f);
-        const float spOver = (mode_ == WindMode::OFF) ? 1.00f : ((mode_ == WindMode::HIGHWAY) ? 1.60f : 1.30f);
+        const float spOver = (mode_ == WindMode::OFF) ? 1.00f : ((mode_ == WindMode::HIGHWAY) ? 1.38f : 1.12f);
         const float nsOver = (mode_ == WindMode::OFF) ? 1.25f : ((mode_ == WindMode::HIGHWAY) ? 2.75f : 2.25f);
 
         for (int k = 0; k < kHalfBins; ++k) {
@@ -469,7 +469,7 @@ private:
             float binOverSub = inSpeechState ? spOver : nsOver;
 
             if (!inSpeechState && k <= 8) binOverSub *= 1.5f;
-            if (inSpeechState && k >= 4 && k <= 46 && freqSnr > 2.6f) binOverSub *= 0.48f;
+            if (inSpeechState && k >= 4 && k <= 50 && freqSnr > 2.2f) binOverSub *= 0.42f;
 
             const float cleanEst = std::max(0.0f, freqPsd - binOverSub * noisePsd_[k]);
             float gain = (freqPsd > 1e-10f) ? std::sqrt(cleanEst / freqPsd) : actMin;

@@ -68,6 +68,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -132,6 +133,14 @@ fun RideComApp(
     var localIp by remember { mutableStateOf(PeerDiscovery.getLocalWifiIp()) }
     var batteryIgnored by remember { mutableStateOf(isBatteryOptimizationIgnored()) }
 
+    LaunchedEffect(state.active) {
+        if (state.active) {
+            peerDiscovery.stop()
+        } else if (deviceName.isNotBlank()) {
+            peerDiscovery.start(deviceName.trim())
+        }
+    }
+
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -177,7 +186,7 @@ fun RideComApp(
                     onAudioCuesChange = { IntercomService.updateAudioCues(prefs, it) },
                     onBack = {
                         showSettings = false
-                        if (deviceName.isNotBlank()) {
+                        if (!state.active && deviceName.isNotBlank()) {
                             peerDiscovery.start(deviceName.trim())
                         }
                     }
@@ -291,7 +300,7 @@ private fun LobbyScreen(
                             shape = RoundedCornerShape(6.dp)
                         ) {
                             Text(
-                                text = "HUD v1.2.7",
+                                text = "HUD v1.2.8",
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.ExtraBold,
                                 color = NeonCyan,
@@ -1355,7 +1364,7 @@ private fun SettingsScreen(
 
         Spacer(Modifier.height(8.dp))
         Text(
-            "RideCom HUD v1.2.7 • Dual-Stream 48kHz Music + Wind-Killer DSP",
+            "RideCom HUD v1.2.8 • Dual-Stream 48kHz Music + Wind-Killer DSP",
             color = TextMuted,
             fontSize = 11.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally)

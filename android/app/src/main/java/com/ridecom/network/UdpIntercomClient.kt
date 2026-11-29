@@ -110,8 +110,8 @@ class UdpIntercomClient(
     @Volatile
     private var lastMediaTxMs: Long = 0L
 
-    @Volatile
-    private var prevVoiceOpus: ByteArray? = null
+    private val recentVoiceFrames = ArrayDeque<ByteArray>(3)
+    private val voiceTxLock = Any()
 
     private val recentMusicFrames = ArrayDeque<ByteArray>(4)
     private var pendingCoalescedMusic: ByteArray? = null
@@ -142,8 +142,8 @@ class UdpIntercomClient(
         sock.reuseAddress = true
         sock.broadcast = true
         sock.soTimeout = 500
-        sock.sendBufferSize = 131072
-        sock.receiveBufferSize = 131072
+        sock.sendBufferSize = 262144
+        sock.receiveBufferSize = 262144
         sock.trafficClass = 0xB8 // DSCP EF (Expedited Forwarding for VoIP)
         sock.bind(InetSocketAddress(this.bindPort))
         boundNetwork?.let { net ->
@@ -189,7 +189,7 @@ class UdpIntercomClient(
 
         socket = createAndBindSocket()
         peerPort = targetPort
-        prevVoiceOpus = null
+        synchronized(voiceTxLock) { recentVoiceFrames.clear() }
         consecutiveSendErrors.set(0)
         lastMediaTxMs = 0L
         lastObservedLocalIp = PeerDiscovery.getLocalWifiIp()
@@ -206,6 +206,7 @@ class UdpIntercomClient(
         )
 
         rxThread = Thread({
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
             val buf = ByteArray(1500)
             val dgram = DatagramPacket(buf, buf.size)
             while (running.get()) {
@@ -346,12 +347,24 @@ class UdpIntercomClient(
     fun sendAudio(opusPayload: ByteArray, flags: Int) {
         val target = peerAddress ?: return
         val sock = socket ?: return
-        val seq = txVoiceSeq.getAndIncrement() and 0xFFFF
         val isEnd = (flags and RideComProtocol.FLAG_TALKSPURT_END) != 0
 
-        val (wirePayload, hasRedundant) = RideComProtocol.packDualFrame(opusPayload, prevVoiceOpus)
-        prevVoiceOpus = if (isEnd) null else opusPayload
-        val finalFlags = if (hasRedundant) (flags or RideComProtocol.FLAG_FEC_PRESENT) else flags
+        val seq: Int
+        val wirePayload: ByteArray
+        val finalFlags: Int
+        synchronized(voiceTxLock) {
+            seq = txVoiceSeq.getAndIncrement() and 0xFFFF
+            if (recentVoiceFrames.size >= 3) {
+                recentVoiceFrames.removeLast()
+            }
+            recentVoiceFrames.addFirst(opusPayload)
+            val (packed, isMulti) = RideComProtocol.packMultiFrame(recentVoiceFrames.toList())
+            if (isEnd) {
+                recentVoiceFrames.clear()
+            }
+            wirePayload = packed
+            finalFlags = if (isMulti) (flags or RideComProtocol.FLAG_MULTI_FRAME) else flags
+        }
 
         val now = SystemClock.elapsedRealtime()
         lastMediaTxMs = now
@@ -501,7 +514,7 @@ class UdpIntercomClient(
         val target = peerAddress
         val targetPort = peerPort
         socket = null
-        prevVoiceOpus = null
+        synchronized(voiceTxLock) { recentVoiceFrames.clear() }
         synchronized(musicTxLock) {
             pendingCoalescedMusic = null
             recentMusicFrames.clear()

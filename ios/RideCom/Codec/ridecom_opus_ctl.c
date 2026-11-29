@@ -1,6 +1,21 @@
+#include <netinet/in.h>
 #include <stdint.h>
+#include <sys/socket.h>
 
 extern int opus_encoder_ctl(void *st, int request, ...);
+
+void ridecom_configure_voice_socket_qos(int fd) {
+    if (fd < 0) return;
+#ifdef SO_NET_SERVICE_TYPE
+    int svc = NET_SERVICE_TYPE_VO;
+    setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svc, (socklen_t)sizeof(svc));
+#endif
+    int tos = 0xB8; /* DSCP EF (46) */
+    setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, (socklen_t)sizeof(tos));
+    int buf_sz = 262144;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, (socklen_t)sizeof(buf_sz));
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, (socklen_t)sizeof(buf_sz));
+}
 
 void ridecom_opus_configure_encoder(void *enc, int32_t bitrate_bps, int32_t music_mode) {
     if (!enc) return;

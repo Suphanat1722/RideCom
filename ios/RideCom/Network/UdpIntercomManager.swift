@@ -1,6 +1,9 @@
 import Darwin
 import Foundation
 
+@_silgen_name("ridecom_configure_voice_socket_qos")
+private func ridecom_configure_voice_socket_qos(_ fd: Int32)
+
 final class UdpIntercomManager {
     private let localName: String
     private let port: UInt16
@@ -10,7 +13,7 @@ final class UdpIntercomManager {
     private var isRunning = false
     private var txVoiceSeq: UInt16 = 0
     private var txMusicSeq: UInt16 = 0
-    private var prevVoiceOpus: Data?
+    private var recentVoiceFrames: [Data] = []
     private var recentMusicFrames: [Data] = []
     private var pendingCoalescedMusic: Data?
     private let lock = NSLock()
@@ -57,7 +60,7 @@ final class UdpIntercomManager {
 
         self.sockFd = fd
         self.isRunning = true
-        self.prevVoiceOpus = nil
+        self.recentVoiceFrames.removeAll(keepingCapacity: true)
         self.recentMusicFrames.removeAll(keepingCapacity: true)
         self.pendingCoalescedMusic = nil
         self.lockedSenderId = nil
@@ -104,8 +107,7 @@ final class UdpIntercomManager {
         setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &reuse, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &reuse, socklen_t(MemoryLayout<Int32>.size))
 
-        var tos: Int32 = 0xB8 // DSCP EF
-        setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, socklen_t(MemoryLayout<Int32>.size))
+        ridecom_configure_voice_socket_qos(fd)
 
         var tv = timeval(tv_sec: 0, tv_usec: 500_000)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
@@ -155,16 +157,22 @@ final class UdpIntercomManager {
         }
         let seq = txVoiceSeq
         txVoiceSeq = txVoiceSeq &+ 1
-        let prev = prevVoiceOpus
         let isEnd = (flags & RideComProtocol.flagTalkspurtEnd) != 0
-        prevVoiceOpus = isEnd ? nil : opusPayload
+        recentVoiceFrames.insert(opusPayload, at: 0)
+        if recentVoiceFrames.count > 3 {
+            recentVoiceFrames.removeLast()
+        }
+        let framesToPack = recentVoiceFrames
+        if isEnd {
+            recentVoiceFrames.removeAll(keepingCapacity: true)
+        }
         let portToUse = peerPort
         let fd = sockFd
         lastMediaTxMs = ProcessInfo.processInfo.systemUptime * 1000.0
         lock.unlock()
 
-        let (wirePayload, hasRedundant) = RideComProtocol.packDualFrame(current: opusPayload, previous: prev)
-        let finalFlags = hasRedundant ? (flags | RideComProtocol.flagFecPresent) : flags
+        let (wirePayload, isMulti) = RideComProtocol.packMultiFrame(framesToPack)
+        let finalFlags = isMulti ? (flags | RideComProtocol.flagMultiFrame) : flags
 
         let packet = RideComPacket(
             type: .audio,
@@ -236,6 +244,7 @@ final class UdpIntercomManager {
         let ip = peerIp
         let portToUse = peerPort
         sockFd = -1
+        recentVoiceFrames.removeAll(keepingCapacity: false)
         recentMusicFrames.removeAll(keepingCapacity: false)
         pendingCoalescedMusic = nil
         lockedSenderId = nil

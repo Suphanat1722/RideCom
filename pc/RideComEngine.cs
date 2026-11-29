@@ -322,7 +322,7 @@ internal sealed class PcJitterBuffer
             _consecutiveMissing++;
             if (!newerQueued)
             {
-                int rearmLimit = _isMusicStream ? 25 : 6;
+                int rearmLimit = _isMusicStream ? 25 : 11;
                 if (_consecutiveMissing >= rearmLimit)
                 {
                     RearmUnlocked();
