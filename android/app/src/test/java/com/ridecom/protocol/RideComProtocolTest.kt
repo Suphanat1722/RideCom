@@ -320,11 +320,47 @@ class RideComProtocolTest {
 
     @Test
     fun systemAudioSoftLimiterPreventsClippingAboveKnee() {
-        assertEquals(12000.toShort(), SystemAudioSharer.softLimitPcm16(12000))
+        assertEquals(18000.toShort(), SystemAudioSharer.softLimitPcm16(18000))
         val limited = SystemAudioSharer.softLimitPcm16(60000).toInt()
-        assertTrue("Expected ceiling <= 22200 but got $limited", limited in 21000..22200)
+        assertTrue("Expected ceiling in 26000..27300 but got $limited", limited in 26000..27300)
         val negLimited = SystemAudioSharer.softLimitPcm16(-60000).toInt()
-        assertTrue("Expected floor >= -22200 but got $negLimited", negLimited in -22200..-21000)
+        assertTrue("Expected floor in -27300..-26000 but got $negLimited", negLimited in -27300..-26000)
+    }
+
+    @Test
+    fun sixOrderAntiAliasingDecimatorSuppresses12kHzFoldbackOver35dB() {
+        fun renderToneRms16k(freqHz: Double): Double {
+            val sharer = SystemAudioSharer()
+            val total48kFrames = 4800 // 100ms @ 48kHz -> 1600 samples @ 16kHz
+            val stereoRaw = ShortArray(total48kFrames * 2)
+            for (n in 0 until total48kFrames) {
+                val sample = (kotlin.math.sin(2.0 * Math.PI * freqHz * n / 48000.0) * 16384.0).toInt().toShort()
+                stereoRaw[n * 2] = sample
+                stereoRaw[n * 2 + 1] = sample
+            }
+            val out16k = FloatArray(total48kFrames / 3)
+            val count = sharer.downconvertTo16kMonoFloat(
+                raw = stereoRaw,
+                readShorts = stereoRaw.size,
+                channels = 2,
+                decimation = 3,
+                out16k = out16k
+            )
+            assertEquals(1600, count)
+            var sumSq = 0.0
+            val steadyStart = 320 // skip initial 20ms filter settle
+            for (i in steadyStart until count) {
+                val v = out16k[i].toDouble()
+                sumSq += v * v
+            }
+            return kotlin.math.sqrt(sumSq / (count - steadyStart))
+        }
+
+        val passbandRms = renderToneRms16k(1000.0)
+        val aliasRms = renderToneRms16k(12000.0)
+        assertTrue("Passband 1kHz RMS should stay strong, got $passbandRms", passbandRms > 0.25)
+        val attenuationDb = 20.0 * kotlin.math.log10(passbandRms / aliasRms.coerceAtLeast(1e-9))
+        assertTrue("Expected > 35 dB rejection of 12kHz foldback, got $attenuationDb dB", attenuationDb > 35.0)
     }
 
     @Test

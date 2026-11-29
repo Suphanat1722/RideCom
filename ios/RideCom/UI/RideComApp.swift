@@ -105,7 +105,7 @@ private struct LobbyView: View {
                                 .font(.system(size: 21, weight: .black))
                                 .tracking(1)
                                 .foregroundColor(.white)
-                            Text("HUD v1.2.6")
+                            Text("HUD v1.2.7")
                                 .font(.system(size: 10, weight: .heavy))
                                 .foregroundColor(Theme.cyan)
                                 .padding(.horizontal, 6)
@@ -649,7 +649,7 @@ private struct ActiveCallView: View {
                                 .font(.caption.weight(.heavy))
                                 .foregroundColor(.white)
                                 .lineLimit(1)
-                            Text(controller.musicLoaded ? "Dedicated 40kbps music stream • Auto-ducks on voice" : "Apple Music Library or Files (.mp3 / .m4a)")
+                            Text(controller.musicLoaded ? "Dedicated 44kbps CELT music • Auto-ducks on voice" : "Apple Music Library or Files (.mp3 / .m4a)")
                                 .font(.caption2)
                                 .foregroundColor(Theme.textMuted)
                         }
@@ -882,7 +882,7 @@ private struct SettingsView: View {
                     }
                 }
 
-                Text("RideCom HUD v1.2.6 • Dual-Stream Music + Wind-Killer DSP")
+                Text("RideCom HUD v1.2.7 • Dual-Stream Music + Wind-Killer DSP")
                     .font(.caption2)
                     .foregroundColor(Theme.textMuted)
                     .frame(maxWidth: .infinity, alignment: .center)

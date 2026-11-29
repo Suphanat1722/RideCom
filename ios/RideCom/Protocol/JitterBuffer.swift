@@ -212,7 +212,7 @@ final class JitterBuffer {
         let nextSlot = slots[peekSeq % capacity]
         nextReadSeq = peekSeq
 
-        if let next = nextSlot, next.seq == peekSeq {
+        if !isMusicStream, let next = nextSlot, next.seq == peekSeq {
             return .fecRecovery(next.payload)
         }
         return .missing

@@ -64,6 +64,7 @@ final class MusicSharer {
     private var presenceEq = MusicBiquad()
     private var smoothedRms: Float = 0.08
     private var autoMakeupGain: Float = 1.0
+    private var appliedGain: Float = 1.0
     private var securityScopedUrl: URL?
 
     private var frameRing: [([Float], Float)?] = Array(repeating: nil, count: ringCapacity)
@@ -83,9 +84,9 @@ final class MusicSharer {
             standardFormatWithSampleRate: RideComProtocol.sampleRate,
             channels: RideComProtocol.channels
         )!
-        subHpf.setHighPass(fs: 16000.0, fc: 95.0, q: 0.70710678)
-        deMudEq.setPeakingEq(fs: 16000.0, fc: 270.0, q: 0.90, gainDb: -2.5)
-        presenceEq.setPeakingEq(fs: 16000.0, fc: 3800.0, q: 0.75, gainDb: 4.5)
+        subHpf.setHighPass(fs: 16000.0, fc: 90.0, q: 0.70710678)
+        deMudEq.setPeakingEq(fs: 16000.0, fc: 260.0, q: 0.90, gainDb: -2.2)
+        presenceEq.setPeakingEq(fs: 16000.0, fc: 3300.0, q: 0.80, gainDb: 2.4)
     }
 
     func loadAndPlay(url: URL, customTitle: String? = nil) throws {
@@ -116,6 +117,7 @@ final class MusicSharer {
         presenceEq.reset()
         smoothedRms = 0.08
         autoMakeupGain = 1.0
+        appliedGain = min(max(volume, 0.05), 2.00)
         frameRing = Array(repeating: nil, count: Self.ringCapacity)
         ringRead = 0
         ringWrite = 0
@@ -159,6 +161,7 @@ final class MusicSharer {
         presenceEq.reset()
         smoothedRms = 0.08
         autoMakeupGain = 1.0
+        appliedGain = min(max(volume, 0.05), 2.00)
         let url = securityScopedUrl
         securityScopedUrl = nil
         lock.unlock()
@@ -187,12 +190,15 @@ final class MusicSharer {
         if ringCount < 40 {
             scheduleRefillUnlocked(generation: generation)
         }
-        let userVolume = volume
+        let startGain = appliedGain
+        let endGain = min(max(volume, 0.05), 2.00) * popped.1
+        appliedGain = endGain
         lock.unlock()
 
-        let gain = min(max(userVolume, 0.05), 2.00) * popped.1
+        let invLen: Float = 1.0 / Float(popped.0.count)
         for i in 0..<popped.0.count {
-            popped.0[i] = Self.softLimitMusic(popped.0[i] * gain)
+            let g = startGain + (endGain - startGain) * (Float(i) * invLen)
+            popped.0[i] = Self.softLimitMusic(popped.0[i] * g)
         }
         return popped.0
     }
@@ -275,10 +281,10 @@ final class MusicSharer {
         accumulator.removeFirst(frameLen)
 
         let frameRms = Float(sqrt(sumSq / Double(frameLen)))
-        if frameRms > 0.004 {
+        if frameRms > 0.012 {
             smoothedRms = 0.90 * smoothedRms + 0.10 * frameRms
-            let desiredMakeup = min(max(0.135 / max(smoothedRms, 0.015), 0.85), 4.0)
-            let alpha: Float = (desiredMakeup < autoMakeupGain) ? 0.25 : 0.02
+            let desiredMakeup = min(max(0.125 / max(smoothedRms, 0.040), 0.80), 2.20)
+            let alpha: Float = (desiredMakeup < autoMakeupGain) ? 0.12 : 0.015
             autoMakeupGain += (desiredMakeup - autoMakeupGain) * alpha
         }
 
@@ -288,23 +294,23 @@ final class MusicSharer {
     @inline(__always)
     static func softLimitMusic(_ x: Float) -> Float {
         let absX = abs(x)
-        if absX <= 0.52 { return x }
+        if absX <= 0.67 { return x }
         let sign: Float = x >= 0 ? 1.0 : -1.0
-        let excess = (absX - 0.52) / 0.16
-        return sign * (0.52 + 0.16 * tanh(excess))
+        let excess = (absX - 0.67) / 0.16
+        return sign * (0.67 + 0.16 * tanh(excess))
     }
 
     @inline(__always)
     static func softLimit(_ x: Float) -> Float {
         let clamped: Float
-        if x > 0.72 {
-            clamped = 0.72 + (x - 0.72) * 0.25
-        } else if x < -0.72 {
-            clamped = -0.72 + (x + 0.72) * 0.25
+        if x > 0.81 {
+            clamped = 0.81 + (x - 0.81) * 0.25
+        } else if x < -0.81 {
+            clamped = -0.81 + (x + 0.81) * 0.25
         } else {
             clamped = x
         }
-        return max(-0.85, min(0.85, clamped))
+        return max(-0.93, min(0.93, clamped))
     }
 
     static func mix(_ music: [Float], into buffer: AVAudioPCMBuffer) {

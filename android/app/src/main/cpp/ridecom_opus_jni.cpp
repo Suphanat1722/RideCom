@@ -21,17 +21,20 @@ Java_com_ridecom_codec_OpusCodec_nativeCreateEncoder(
         return 0L;
     }
     if (isMusic) {
-        opus_encoder_ctl(enc, OPUS_SET_BITRATE(40000));
-        opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(7));
+        opus_encoder_ctl(enc, OPUS_SET_BITRATE(44000));
+        opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(8));
         opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
         opus_encoder_ctl(enc, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_WIDEBAND));
+        opus_encoder_ctl(enc, OPUS_SET_VBR(1));
+        opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC(0));
+        opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(0));
     } else {
         opus_encoder_ctl(enc, OPUS_SET_BITRATE(bitrateBps));
         opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(5));
         opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
+        opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC(1));
+        opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(20));
     }
-    opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC(1));
-    opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(20));
     opus_encoder_ctl(enc, OPUS_SET_DTX(0));
     return reinterpret_cast<jlong>(enc);
 }
@@ -72,12 +75,17 @@ Java_com_ridecom_codec_OpusCodec_nativeSetMusicMode(
         if (musicMode) {
             opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
             opus_encoder_ctl(enc, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_WIDEBAND));
-            opus_encoder_ctl(enc, OPUS_SET_BITRATE(40000));
-            opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(7));
+            opus_encoder_ctl(enc, OPUS_SET_BITRATE(44000));
+            opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(8));
+            opus_encoder_ctl(enc, OPUS_SET_VBR(1));
+            opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC(0));
+            opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(0));
         } else {
             opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
             opus_encoder_ctl(enc, OPUS_SET_BITRATE(voiceBitrateBps));
             opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(5));
+            opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC(1));
+            opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(20));
         }
     }
 }

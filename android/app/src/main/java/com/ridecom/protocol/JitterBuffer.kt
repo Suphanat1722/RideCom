@@ -199,7 +199,7 @@ class JitterBuffer(
         val nextSlot = slots[peekSeq % capacity]
         nextReadSeq = peekSeq
 
-        return if (nextSlot != null && nextSlot.seq == peekSeq) {
+        return if (!isMusicStream && nextSlot != null && nextSlot.seq == peekSeq) {
             PopResult.FecRecovery(nextSlot.payload)
         } else {
             PopResult.Missing

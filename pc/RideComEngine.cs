@@ -342,7 +342,7 @@ internal sealed class PcJitterBuffer
             int peekSeq = (_nextReadSeq + 1) & 0xFFFF;
             var nextSlot = _slots[peekSeq % Capacity];
             _nextReadSeq = peekSeq;
-            if (nextSlot.HasValue && nextSlot.Value.Seq == peekSeq)
+            if (!_isMusicStream && nextSlot.HasValue && nextSlot.Value.Seq == peekSeq)
             {
                 payload = nextSlot.Value.Payload;
                 return 2;

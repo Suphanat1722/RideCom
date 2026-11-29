@@ -185,7 +185,7 @@ final class IntercomController: ObservableObject {
 
         do {
             let vCodec = try OpusCodec(bitrateBps: bitrateKbps * 1000, isMusic: false)
-            let mCodec = try OpusCodec(bitrateBps: 40000, isMusic: true)
+            let mCodec = try OpusCodec(bitrateBps: 44000, isMusic: true)
             voiceCodec = vCodec
             musicCodec = mCodec
 
@@ -638,23 +638,29 @@ final class IntercomController: ObservableObject {
         stateLock.unlock()
 
         if hasRemoteMusic {
+            let prevDuck = rxMusicDuckGain
             let targetDuck: Float = (hasRemoteVoice || voiceCoalesce) ? 0.38 : 1.0
             let alpha: Float = targetDuck < rxMusicDuckGain ? 0.35 : 0.06
             rxMusicDuckGain += (targetDuck - rxMusicDuckGain) * alpha
-            for i in 0..<RideComProtocol.frameSamples {
-                remoteMusicSamples[i] *= rxMusicDuckGain
+            if prevDuck < 0.999 || rxMusicDuckGain < 0.999 {
+                let invLen: Float = 1.0 / Float(RideComProtocol.frameSamples)
+                for i in 0..<RideComProtocol.frameSamples {
+                    remoteMusicSamples[i] *= prevDuck + (rxMusicDuckGain - prevDuck) * (Float(i) * invLen)
+                }
             }
             MusicSharer.mix(remoteMusicSamples, into: outBuf)
         }
 
         if let localMusic = musicSharer.nextFrame() {
+            let prevLocalDuck = localMusicDuckGain
             let targetLocalDuck: Float = duckForLocal ? 0.38 : 1.0
             let localAlpha: Float = targetLocalDuck < localMusicDuckGain ? 0.35 : 0.06
             localMusicDuckGain += (targetLocalDuck - localMusicDuckGain) * localAlpha
             var localMonitor = localMusic
-            if localMusicDuckGain < 0.99 {
+            if prevLocalDuck < 0.999 || localMusicDuckGain < 0.999 {
+                let invLen: Float = 1.0 / Float(localMonitor.count)
                 for i in 0..<localMonitor.count {
-                    localMonitor[i] *= localMusicDuckGain
+                    localMonitor[i] *= prevLocalDuck + (localMusicDuckGain - prevLocalDuck) * (Float(i) * invLen)
                 }
             }
             MusicSharer.mix(localMonitor, into: outBuf)

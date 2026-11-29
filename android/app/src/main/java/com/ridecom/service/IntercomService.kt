@@ -272,7 +272,7 @@ class IntercomService : Service() {
 
             val vCodec = OpusCodec(current.bitrateKbps * 1000, isMusic = false)
             voiceCodec = vCodec
-            val mCodec = OpusCodec(40000, isMusic = true)
+            val mCodec = OpusCodec(44000, isMusic = true)
             musicCodec = mCodec
             val dsp = WindDsp(current.windMode)
             windDsp = dsp
@@ -618,12 +618,15 @@ class IntercomService : Service() {
                     wasPlayingRemoteMusic = hasRemoteMusic
 
                     if (hasRemoteMusic) {
+                        val prevDuck = rxMusicDuckGain
                         val targetDuck = if (hasRemoteVoice || wasTransmittingVoice) 0.38f else 1.0f
                         val alpha = if (targetDuck < rxMusicDuckGain) 0.35f else 0.06f
                         rxMusicDuckGain += (targetDuck - rxMusicDuckGain) * alpha
-                        if (rxMusicDuckGain < 0.99f) {
+                        if (prevDuck < 0.999f || rxMusicDuckGain < 0.999f) {
+                            val invLen = 1.0f / musicDecodeBuf.size.toFloat()
                             for (i in musicDecodeBuf.indices) {
-                                musicDecodeBuf[i] = (musicDecodeBuf[i] * rxMusicDuckGain).toInt().toShort()
+                                val g = prevDuck + (rxMusicDuckGain - prevDuck) * (i * invLen)
+                                musicDecodeBuf[i] = (musicDecodeBuf[i] * g).toInt().toShort()
                             }
                         }
                         SystemAudioSharer.mixInto(outPcm, musicDecodeBuf)
