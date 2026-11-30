@@ -393,7 +393,7 @@ final class IntercomController: ObservableObject {
         guard n == RideComProtocol.frameSamples else { return }
 
         stateLock.lock()
-        if pendingVoiceFrames >= 6 {
+        if pendingVoiceFrames >= 32 {
             stateLock.unlock()
             return
         }
@@ -580,11 +580,18 @@ final class IntercomController: ObservableObject {
                 }
             }
         case .missing:
-            if consecutiveVoicePlc < 3 {
+            if consecutiveVoicePlc < 4 {
                 consecutiveVoicePlc += 1
                 if vCodec.decodePlc(into: &voiceSamples) {
                     hasRemoteVoice = true
-                    if consecutiveVoicePlc >= 2 {
+                    if consecutiveVoicePlc == 3 {
+                        for i in 0..<RideComProtocol.frameSamples {
+                            voiceSamples[i] *= 0.80
+                        }
+                    } else if consecutiveVoicePlc >= 4 {
+                        for i in 0..<RideComProtocol.frameSamples {
+                            voiceSamples[i] *= 0.55
+                        }
                         AudioCueMixer.applyFade(&voiceSamples, fadeIn: false)
                     }
                 }

@@ -11,11 +11,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjectionManager
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
-import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -86,11 +81,6 @@ class IntercomService : Service() {
     private class MusicTxTask(val pcm: ShortArray?)
 
     private var wakeLock: PowerManager.WakeLock? = null
-    private var wifiLock: WifiManager.WifiLock? = null
-    private var multicastLock: WifiManager.MulticastLock? = null
-    private var wifiNetworkCallback: ConnectivityManager.NetworkCallback? = null
-    @Volatile
-    private var activeWifiNetwork: Network? = null
 
     private val musicTxQueue = ArrayBlockingQueue<MusicTxTask>(16)
     private var musicTxThread: Thread? = null
@@ -279,7 +269,6 @@ class IntercomService : Service() {
 
             val client = UdpIntercomClient(localName = deviceName)
             udpClient = client
-            activeWifiNetwork?.let { client.bindToNetwork(it) }
 
             musicTxQueue.clear()
             musicTxRunning = true
@@ -333,11 +322,6 @@ class IntercomService : Service() {
                     pushUnpackedToBuffer(packet, musicJitterBuffer)
                 },
                 onPeerUpdate = { connected, name, ip, rtt ->
-                    if (connected) {
-                        releaseMulticastLockOnly()
-                    } else if (_state.value.active) {
-                        acquireMulticastLockIfNeeded()
-                    }
                     if (connected && !wasPeerConnected) {
                         wasPeerConnected = true
                         cueMixer.play(CueTone.CONNECTED)
@@ -534,12 +518,19 @@ class IntercomService : Service() {
                             }
                         }
                         is PopResult.Missing -> {
-                            if (consecutiveVoicePlc < 3) {
+                            if (consecutiveVoicePlc < 4) {
                                 consecutiveVoicePlc++
                                 try {
                                     if (vCodec.decodePlc(outPcm) > 0) {
                                         hasRemoteVoice = true
-                                        if (consecutiveVoicePlc >= 2) {
+                                        if (consecutiveVoicePlc == 3) {
+                                            for (i in outPcm.indices) {
+                                                outPcm[i] = (outPcm[i] * 0.80f).toInt().toShort()
+                                            }
+                                        } else if (consecutiveVoicePlc >= 4) {
+                                            for (i in outPcm.indices) {
+                                                outPcm[i] = (outPcm[i] * 0.55f).toInt().toShort()
+                                            }
                                             AudioCueMixer.applyFade(outPcm, fadeIn = false)
                                         }
                                     }
@@ -838,7 +829,6 @@ class IntercomService : Service() {
         _state.update { it.copy(preferBluetooth = nextBt, audioRoute = route) }
     }
 
-    @Suppress("DEPRECATION")
     private fun acquireLocks() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RideCom::IntercomWakeLock")
@@ -846,82 +836,11 @@ class IntercomService : Service() {
                 setReferenceCounted(false)
                 acquire()
             }
-
-        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        // Always use WIFI_MODE_FULL_HIGH_PERF: Android 10+ disables LOW_LATENCY the instant the screen turns off.
-        wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "RideCom::HotspotKeepAliveWifiLock")
-            .apply {
-                setReferenceCounted(false)
-                acquire()
-            }
-        acquireMulticastLockIfNeeded()
-
-        // Passively observe Wi-Fi availability and bind RideCom's UDP socket to Wi-Fi without calling
-        // requestNetwork (which can trigger Android to drop/re-associate the iPhone Hotspot link).
-        try {
-            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            activeWifiNetwork = cm.allNetworks.firstOrNull { net ->
-                cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-            }
-            val req = NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .build()
-            val cb = object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) {
-                    activeWifiNetwork = network
-                    udpClient?.bindToNetwork(network)
-                    val gw = PeerDiscovery.getDefaultGatewayIp(this@IntercomService)
-                    if (!gw.isNullOrBlank()) udpClient?.updateGatewayHint(gw)
-                }
-
-                override fun onLost(network: Network) {
-                    if (activeWifiNetwork == network) {
-                        activeWifiNetwork = null
-                        udpClient?.bindToNetwork(null)
-                    }
-                }
-            }
-            wifiNetworkCallback = cb
-            cm.registerNetworkCallback(req, cb)
-        } catch (_: Throwable) {}
-    }
-
-    private fun acquireMulticastLockIfNeeded() {
-        try {
-            if (multicastLock?.isHeld == true) return
-            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            val lock = multicastLock ?: wm.createMulticastLock("RideCom::IntercomBroadcastLock").apply {
-                setReferenceCounted(false)
-            }
-            lock.acquire()
-            multicastLock = lock
-        } catch (_: Throwable) {}
-    }
-
-    private fun releaseMulticastLockOnly() {
-        try {
-            if (multicastLock?.isHeld == true) {
-                multicastLock?.release()
-            }
-        } catch (_: Throwable) {}
-        multicastLock = null
     }
 
     private fun releaseLocks() {
-        wifiNetworkCallback?.let { cb ->
-            try {
-                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-                cm.unregisterNetworkCallback(cb)
-            } catch (_: Throwable) {}
-        }
-        wifiNetworkCallback = null
-        activeWifiNetwork = null
-        try { if (multicastLock?.isHeld == true) multicastLock?.release() } catch (_: Throwable) {}
         try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Throwable) {}
-        try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (_: Throwable) {}
-        multicastLock = null
         wakeLock = null
-        wifiLock = null
     }
 
     private fun createNotificationChannel() {

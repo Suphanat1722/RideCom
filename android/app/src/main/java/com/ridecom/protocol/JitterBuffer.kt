@@ -138,7 +138,7 @@ class JitterBuffer(
         }
 
         // Gentle catch-up: skip only 1 frame at a time if buffer grows too deep
-        val maxAllowedDepth = if (isMusicStream) 28 else (currentTargetFrames + 8).coerceAtMost(18)
+        val maxAllowedDepth = if (isMusicStream) 28 else (currentTargetFrames + 8).coerceAtMost(20)
         if (bufferedDepth > maxAllowedDepth) {
             slots[nextReadSeq % capacity] = null
             nextReadSeq = (nextReadSeq + 1) and 0xFFFF
@@ -156,8 +156,8 @@ class JitterBuffer(
             totalExpected++
             if (preset.adaptive && !isMusicStream) {
                 stableReads++
-                // Shrink after 2.4 seconds (120 frames) of 0-loss stability, never below 40ms (2 frames)
-                if (stableReads >= 120 && currentTargetFrames > 2) {
+                // Shrink after 5.0 seconds (250 frames) of 0-loss stability, never below 60ms (3 frames)
+                if (stableReads >= 250 && currentTargetFrames > 3) {
                     currentTargetFrames--
                     stableReads = 0
                 }
@@ -191,7 +191,7 @@ class JitterBuffer(
         totalExpected++
         totalLost++
         stableReads = 0
-        if (preset.adaptive && !isMusicStream && currentTargetFrames < 9) {
+        if (preset.adaptive && !isMusicStream && currentTargetFrames < 10) {
             currentTargetFrames++
         }
 
@@ -212,9 +212,9 @@ class JitterBuffer(
         totalLost += lostBurst
         pendingLost = 0
         stableReads = 0
-        if (preset.adaptive && !isMusicStream && currentTargetFrames < 9) {
+        if (preset.adaptive && !isMusicStream && currentTargetFrames < 10) {
             val step = if (lostBurst >= 3) 2 else 1
-            currentTargetFrames = (currentTargetFrames + step).coerceAtMost(9)
+            currentTargetFrames = (currentTargetFrames + step).coerceAtMost(10)
         }
     }
 

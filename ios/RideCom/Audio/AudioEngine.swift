@@ -11,14 +11,59 @@ enum AudioRouteKind: String {
 /// Real-time full-duplex iOS AudioEngine using hardware-clock pull-driven AVAudioSourceNode
 /// (eliminates AVAudioPlayerNode + DispatchSourceTimer silent stalls with VoiceProcessingIO).
 final class AudioEngine {
+    private struct CaptureBiquad {
+        var b0: Float = 1
+        var b1: Float = 0
+        var b2: Float = 0
+        var a1: Float = 0
+        var a2: Float = 0
+        var z1: Float = 0
+        var z2: Float = 0
+
+        mutating func configureLowPass(sampleRate: Double, cutoffHz: Double, q: Double) {
+            let safeRate = max(sampleRate, 8000.0)
+            let clampedCutoff = min(cutoffHz, safeRate * 0.45)
+            let w0 = 2.0 * Double.pi * clampedCutoff / safeRate
+            let cosW0 = cos(w0)
+            let alpha = sin(w0) / (2.0 * q)
+            let a0 = 1.0 + alpha
+            b0 = Float(((1.0 - cosW0) * 0.5) / a0)
+            b1 = Float((1.0 - cosW0) / a0)
+            b2 = b0
+            a1 = Float((-2.0 * cosW0) / a0)
+            a2 = Float((1.0 - alpha) / a0)
+            z1 = 0
+            z2 = 0
+        }
+
+        mutating func reset() {
+            z1 = 0
+            z2 = 0
+        }
+
+        mutating func process(_ x: Float) -> Float {
+            let y = b0 * x + z1
+            z1 = b1 * x - a1 * y + z2
+            z2 = b2 * x - a2 * y
+            return y
+        }
+    }
+
     private let engine = AVAudioEngine()
     private let canonicalFormat: AVAudioFormat
     private let captureFrameBuffer: AVAudioPCMBuffer
 
     private var sourceNode: AVAudioSourceNode?
-    private var converter: AVAudioConverter?
+    private var sinkNode: AVAudioSinkNode?
     private let captureLock = NSLock()
-    private var captureAccum: [Float] = []
+    private var captureAccum: [Float] = [Float](repeating: 0, count: 4096)
+    private var captureAccumCount: Int = 0
+    private var captureNeedsAntiAlias: Bool = false
+    private var captureAaStage1 = CaptureBiquad()
+    private var captureAaStage2 = CaptureBiquad()
+    private var captureResampleStep: Double = 1.0
+    private var captureResampleCountdown: Double = 1.0
+    private var capturePrevFiltered: Float = 0.0
 
     // Render-thread ring buffer for exact 20ms frame pulling
     private let renderLock = NSLock()
@@ -62,7 +107,11 @@ final class AudioEngine {
         self.onRouteChanged = onRouteChanged
 
         captureLock.lock()
-        captureAccum.removeAll(keepingCapacity: true)
+        captureAccumCount = 0
+        captureResampleCountdown = 1.0
+        capturePrevFiltered = 0.0
+        captureAaStage1.reset()
+        captureAaStage2.reset()
         captureLock.unlock()
 
         renderLock.lock()
@@ -87,9 +136,24 @@ final class AudioEngine {
         // but disable it on headsets when WindDsp is active so speech isn't double-suppressed.
         let targetVp = enabled || isSpeaker
         if engine.inputNode.isVoiceProcessingEnabled != targetVp {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
+            stopAndDetachEngineGraph()
             try? startEngineGraph()
+        }
+    }
+
+    private func stopAndDetachEngineGraph(resetEngine: Bool = false) {
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        if let src = sourceNode {
+            engine.detach(src)
+            sourceNode = nil
+        }
+        if let sink = sinkNode {
+            engine.detach(sink)
+            sinkNode = nil
+        }
+        if resetEngine {
+            engine.reset()
         }
     }
 
@@ -112,17 +176,14 @@ final class AudioEngine {
 
         NotificationCenter.default.removeObserver(self)
 
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        if let src = sourceNode {
-            engine.detach(src)
-            sourceNode = nil
-        }
-        engine.reset()
+        stopAndDetachEngineGraph(resetEngine: true)
 
         captureLock.lock()
-        converter = nil
-        captureAccum.removeAll(keepingCapacity: false)
+        captureAccumCount = 0
+        captureResampleCountdown = 1.0
+        capturePrevFiltered = 0.0
+        captureAaStage1.reset()
+        captureAaStage2.reset()
         captureLock.unlock()
 
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
@@ -181,16 +242,40 @@ final class AudioEngine {
             throw NSError(domain: "RideCom.AudioEngine", code: -2, userInfo: [NSLocalizedDescriptionKey: "Audio input route is temporarily unavailable"])
         }
 
+        if let existingSink = sinkNode {
+            engine.detach(existingSink)
+            sinkNode = nil
+        }
+
+        let sinkFormat = AVAudioFormat(
+            standardFormatWithSampleRate: hwFormat.sampleRate,
+            channels: hwFormat.channelCount
+        ) ?? hwFormat
+
         captureLock.lock()
-        converter = AVAudioConverter(from: hwFormat, to: canonicalFormat)
-        captureAccum.removeAll(keepingCapacity: true)
+        captureNeedsAntiAlias = sinkFormat.sampleRate > 16500.0
+        if captureNeedsAntiAlias {
+            // 4th-order Butterworth LPF (7 kHz cutoff) for artifact-free 16 kHz resampling
+            captureAaStage1.configureLowPass(sampleRate: sinkFormat.sampleRate, cutoffHz: 7000.0, q: 0.54119610)
+            captureAaStage2.configureLowPass(sampleRate: sinkFormat.sampleRate, cutoffHz: 7000.0, q: 1.30656296)
+        } else {
+            captureAaStage1.reset()
+            captureAaStage2.reset()
+        }
+        captureResampleStep = sinkFormat.sampleRate / canonicalFormat.sampleRate
+        captureResampleCountdown = 1.0
+        capturePrevFiltered = 0.0
+        captureAccumCount = 0
         captureLock.unlock()
 
-        let tapBufferSize = AVAudioFrameCount(max(256, Int(hwFormat.sampleRate * 0.02)))
         inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: hwFormat) { [weak self] buffer, _ in
-            self?.handleCapturedBuffer(buffer)
+        let sink = AVAudioSinkNode { [weak self] _, frameCount, inputData -> OSStatus in
+            self?.handleSinkAudio(frameCount: frameCount, audioBufferList: inputData)
+            return noErr
         }
+        sinkNode = sink
+        engine.attach(sink)
+        engine.connect(inputNode, to: sink, format: sinkFormat)
 
         engine.prepare()
         try engine.start()
@@ -234,58 +319,73 @@ final class AudioEngine {
         }
     }
 
-    private func handleCapturedBuffer(_ inputBuffer: AVAudioPCMBuffer) {
-        guard inputBuffer.format.sampleRate > 0 else { return }
+    private func handleSinkAudio(frameCount: AVAudioFrameCount, audioBufferList: UnsafePointer<AudioBufferList>) {
+        let count = Int(frameCount)
+        guard count > 0 else { return }
+
+        let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: audioBufferList))
+        let chCount = abl.count
+        guard chCount > 0, let ch0Ptr = abl[0].mData?.assumingMemoryBound(to: Float.self) else { return }
 
         captureLock.lock()
-        guard let activeConverter = converter else {
+        guard sinkNode != nil else {
             captureLock.unlock()
             return
         }
-
-        let ratio = canonicalFormat.sampleRate / inputBuffer.format.sampleRate
-        let expectedFrames = AVAudioFrameCount(ceil(Double(inputBuffer.frameLength) * ratio)) + 16
-        guard let outBuffer = AVAudioPCMBuffer(pcmFormat: canonicalFormat, frameCapacity: expectedFrames) else {
-            captureLock.unlock()
-            return
-        }
-
-        var error: NSError?
-        var consumed = false
-        activeConverter.convert(to: outBuffer, error: &error) { _, outStatus in
-            if consumed {
-                outStatus.pointee = .noDataNow
-                return nil
-            }
-            consumed = true
-            outStatus.pointee = .haveData
-            return inputBuffer
-        }
-
-        guard error == nil, let channelData = outBuffer.floatChannelData?[0] else {
-            captureLock.unlock()
-            return
-        }
-        let count = Int(outBuffer.frameLength)
-        guard count > 0 else {
-            captureLock.unlock()
-            return
-        }
-
-        captureAccum.append(contentsOf: UnsafeBufferPointer(start: channelData, count: count))
-
+        let useAA = captureNeedsAntiAlias
+        let step = captureResampleStep
         let frameLen = RideComProtocol.frameSamples
-        while captureAccum.count >= frameLen {
-            captureFrameBuffer.frameLength = AVAudioFrameCount(frameLen)
-            if let dst = captureFrameBuffer.floatChannelData?[0] {
-                captureAccum.withUnsafeBufferPointer { src in
-                    dst.update(from: src.baseAddress!, count: frameLen)
+        let invCh: Float = chCount > 1 ? (1.0 / Float(chCount)) : 1.0
+
+        for i in 0..<count {
+            var sample = ch0Ptr[i]
+            if chCount > 1 {
+                var sum = sample
+                var validCh = 1
+                for ch in 1..<chCount {
+                    if let ptr = abl[ch].mData?.assumingMemoryBound(to: Float.self) {
+                        sum += ptr[i]
+                        validCh += 1
+                    }
                 }
+                sample = (validCh == chCount) ? (sum * invCh) : (sum / Float(validCh))
             }
-            captureAccum.removeFirst(frameLen)
-            captureLock.unlock()
-            onCaptureFrame?(captureFrameBuffer)
-            captureLock.lock()
+            if !sample.isFinite { sample = 0 }
+            let filtered = useAA ? captureAaStage2.process(captureAaStage1.process(sample)) : sample
+
+            captureResampleCountdown -= 1.0
+            while captureResampleCountdown <= 0.0 {
+                let alpha = Float(max(0.0, min(1.0, 1.0 + captureResampleCountdown)))
+                let outSample = capturePrevFiltered + alpha * (filtered - capturePrevFiltered)
+                if captureAccumCount < captureAccum.count {
+                    captureAccum[captureAccumCount] = outSample
+                    captureAccumCount += 1
+                }
+                if captureAccumCount >= frameLen {
+                    captureFrameBuffer.frameLength = AVAudioFrameCount(frameLen)
+                    if let dst = captureFrameBuffer.floatChannelData?[0] {
+                        captureAccum.withUnsafeBufferPointer { src in
+                            dst.update(from: src.baseAddress!, count: frameLen)
+                        }
+                    }
+                    let rem = captureAccumCount - frameLen
+                    if rem > 0 {
+                        for j in 0..<rem {
+                            captureAccum[j] = captureAccum[frameLen + j]
+                        }
+                    }
+                    captureAccumCount = rem
+                    captureLock.unlock()
+                    onCaptureFrame?(captureFrameBuffer)
+                    captureLock.lock()
+                    guard sinkNode != nil else {
+                        captureLock.unlock()
+                        return
+                    }
+                }
+                captureResampleCountdown += step
+            }
+            capturePrevFiltered = filtered
         }
         captureLock.unlock()
     }
@@ -324,7 +424,6 @@ final class AudioEngine {
                 self.wasInterrupted = true
                 self.recoveryWorkItem?.cancel()
                 self.recoveryWorkItem = nil
-                self.engine.inputNode.removeTap(onBus: 0)
                 self.engine.pause()
             case .ended:
                 self.wasInterrupted = false
@@ -351,14 +450,11 @@ final class AudioEngine {
             guard let self = self, self.isRunning, !self.wasInterrupted else { return }
             do {
                 if fullReset {
-                    self.engine.inputNode.removeTap(onBus: 0)
-                    self.engine.stop()
-                    self.engine.reset()
+                    self.stopAndDetachEngineGraph(resetEngine: true)
                 }
                 try self.configureSession(preferBluetooth: self.preferBluetooth)
                 if !self.engine.isRunning {
-                    self.engine.inputNode.removeTap(onBus: 0)
-                    self.engine.stop()
+                    self.stopAndDetachEngineGraph()
                     try self.startEngineGraph()
                 }
                 self.updateRouteState()
@@ -383,8 +479,7 @@ final class AudioEngine {
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.isRunning else { return }
-            self.engine.inputNode.removeTap(onBus: 0)
-            self.engine.stop()
+            self.stopAndDetachEngineGraph()
             try? self.startEngineGraph()
             self.updateRouteState()
         }

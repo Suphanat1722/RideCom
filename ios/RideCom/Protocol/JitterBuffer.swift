@@ -156,7 +156,7 @@ final class JitterBuffer {
             }
         }
 
-        let maxAllowedDepth = isMusicStream ? 28 : min(currentTargetFrames + 8, 18)
+        let maxAllowedDepth = isMusicStream ? 28 : min(currentTargetFrames + 8, 20)
         if bufferedDepth > maxAllowedDepth {
             slots[nextReadSeq % capacity] = nil
             nextReadSeq = (nextReadSeq + 1) & 0xFFFF
@@ -173,7 +173,7 @@ final class JitterBuffer {
             totalExpected += 1
             if preset.isAdaptive && !isMusicStream {
                 stableReads += 1
-                if stableReads >= 120 && currentTargetFrames > 2 {
+                if stableReads >= 250 && currentTargetFrames > 3 {
                     currentTargetFrames -= 1
                     stableReads = 0
                 }
@@ -204,7 +204,7 @@ final class JitterBuffer {
         totalExpected += 1
         totalLost += 1
         stableReads = 0
-        if preset.isAdaptive && !isMusicStream && currentTargetFrames < 9 {
+        if preset.isAdaptive && !isMusicStream && currentTargetFrames < 10 {
             currentTargetFrames += 1
         }
 
@@ -224,9 +224,9 @@ final class JitterBuffer {
         totalLost += Int64(lostBurst)
         pendingLost = 0
         stableReads = 0
-        if preset.isAdaptive && !isMusicStream && currentTargetFrames < 9 {
+        if preset.isAdaptive && !isMusicStream && currentTargetFrames < 10 {
             let step = lostBurst >= 3 ? 2 : 1
-            currentTargetFrames = min(currentTargetFrames + step, 9)
+            currentTargetFrames = min(currentTargetFrames + step, 10)
         }
     }
 

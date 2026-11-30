@@ -458,7 +458,7 @@ internal sealed class JitterWaveProvider : IWaveProvider
 
     private void FillNextFrame()
     {
-        bool hasVoice = DecodeStream(_voiceBuffer, _voiceDecoder, _voiceScratch, ref _consecutiveVoicePlc, ref _wasPlayingVoice, maxPlcFrames: 3);
+        bool hasVoice = DecodeStream(_voiceBuffer, _voiceDecoder, _voiceScratch, ref _consecutiveVoicePlc, ref _wasPlayingVoice, maxPlcFrames: 4);
         bool dummyWasMusic = true;
         bool hasMusic = DecodeStream(_musicBuffer, _musicDecoder, _musicScratch, ref _consecutiveMusicPlc, ref dummyWasMusic, maxPlcFrames: 6);
 
@@ -561,7 +561,7 @@ internal sealed class JitterWaveProvider : IWaveProvider
             if (decoded > 0)
             {
                 hasAudio = true;
-                if (maxPlcFrames > 3 && consecutivePlc >= 4)
+                if (maxPlcFrames > 4 && consecutivePlc >= 4)
                 {
                     float taper = consecutivePlc switch
                     {
@@ -575,9 +575,23 @@ internal sealed class JitterWaveProvider : IWaveProvider
                     }
                     if (consecutivePlc >= maxPlcFrames) ApplyFade(outPcm, fadeIn: false);
                 }
-                else if (maxPlcFrames <= 3 && consecutivePlc >= 2)
+                else if (maxPlcFrames <= 4)
                 {
-                    ApplyFade(outPcm, fadeIn: false);
+                    if (consecutivePlc == 3)
+                    {
+                        for (int i = 0; i < outPcm.Length; i++)
+                        {
+                            outPcm[i] = (short)(outPcm[i] * 0.80f);
+                        }
+                    }
+                    else if (consecutivePlc >= 4)
+                    {
+                        for (int i = 0; i < outPcm.Length; i++)
+                        {
+                            outPcm[i] = (short)(outPcm[i] * 0.55f);
+                        }
+                        ApplyFade(outPcm, fadeIn: false);
+                    }
                 }
             }
         }

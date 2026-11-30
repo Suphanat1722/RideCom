@@ -7,10 +7,14 @@ extern int opus_encoder_ctl(void *st, int request, ...);
 void ridecom_configure_voice_socket_qos(int fd) {
     if (fd < 0) return;
 #ifdef SO_NET_SERVICE_TYPE
+#ifdef NET_SERVICE_TYPE_VI
+    int svc = NET_SERVICE_TYPE_VI;
+#else
     int svc = NET_SERVICE_TYPE_VO;
+#endif
     setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svc, (socklen_t)sizeof(svc));
 #endif
-    int tos = 0xB8; /* DSCP EF (46) */
+    int tos = 0x88; /* DSCP AF41 (34) / WMM AC_VI */
     setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, (socklen_t)sizeof(tos));
     int buf_sz = 262144;
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, (socklen_t)sizeof(buf_sz));

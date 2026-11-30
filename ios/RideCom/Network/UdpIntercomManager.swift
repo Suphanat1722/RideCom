@@ -88,7 +88,7 @@ final class UdpIntercomManager {
         }
 
         let timer = DispatchSource.makeTimerSource(queue: keepAliveQueue)
-        timer.schedule(deadline: .now() + .milliseconds(200), repeating: .milliseconds(400))
+        timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(600))
         timer.setEventHandler { [weak self] in
             self?.sendKeepAliveTick()
         }
@@ -436,7 +436,7 @@ final class UdpIntercomManager {
             lastObservedLocalIp = currentLocalIp
         }
         // Only recreate BSD socket when offline so live calls are never interrupted.
-        let needsRebind = !currentlyAlive && (ipChanged || consecutiveSendErrors >= 6)
+        let needsRebind = !currentlyAlive && (ipChanged || consecutiveSendErrors >= 4)
         lock.unlock()
 
         if needsRebind {
@@ -456,7 +456,7 @@ final class UdpIntercomManager {
         let fd = sockFd
         let scanTicks = keepAliveScanTicks
         let onlineTicks = keepAliveOnlineTicks
-        let isIdleSilence = (nowMs - lastMediaTxMs) >= 320.0
+        let isIdleSilence = (nowMs - lastMediaTxMs) >= 1200.0
         if !alive {
             keepAliveScanTicks += 1
             keepAliveOnlineTicks = 0
@@ -488,7 +488,7 @@ final class UdpIntercomManager {
                     }
                 }
             }
-        } else if currentPeerIp != nil && (isIdleSilence || onlineTicks % 5 == 0) {
+        } else if currentPeerIp != nil && (isIdleSilence || onlineTicks % 8 == 0) {
             var nowBE = Int64(nowMs).bigEndian
             let payload = withUnsafeBytes(of: &nowBE) { Data($0) }
             sendControl(type: .ping, payload: payload)

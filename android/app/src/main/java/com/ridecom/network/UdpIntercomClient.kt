@@ -1,6 +1,5 @@
 package com.ridecom.network
 
-import android.net.Network
 import android.os.SystemClock
 import com.ridecom.protocol.PacketType
 import com.ridecom.protocol.RideComPacket
@@ -103,8 +102,6 @@ class UdpIntercomClient(
     private var sessionFilter: PeerSessionFilter = PeerSessionFilter(senderId)
     @Volatile
     private var realGatewayIp: String? = null
-    @Volatile
-    private var boundNetwork: Network? = null
     private var lastObservedLocalIp: String? = null
     private val consecutiveSendErrors = AtomicInteger(0)
     @Volatile
@@ -144,20 +141,10 @@ class UdpIntercomClient(
         sock.soTimeout = 500
         sock.sendBufferSize = 262144
         sock.receiveBufferSize = 262144
-        sock.trafficClass = 0xB8 // DSCP EF (Expedited Forwarding for VoIP)
+        // DSCP AF41 / WMM AC_VI: high video/interactive priority without starving EAPOL GTK frames in AC_VO
+        sock.trafficClass = 0x88
         sock.bind(InetSocketAddress(this.bindPort))
-        boundNetwork?.let { net ->
-            try { net.bindSocket(sock) } catch (_: Throwable) {}
-        }
         return sock
-    }
-
-    fun bindToNetwork(network: Network?) {
-        boundNetwork = network
-        val sock = socket
-        if (network != null && sock != null && !sock.isClosed) {
-            try { network.bindSocket(sock) } catch (_: Throwable) {}
-        }
     }
 
     fun updateGatewayHint(gwIp: String?) {
@@ -307,7 +294,7 @@ class UdpIntercomClient(
                 }
 
                 // Never swap or rebind socket while live packets are flowing; only recover when offline.
-                if (!alive && (ipChanged || consecutiveSendErrors.get() >= 6)) {
+                if (!alive && (ipChanged || consecutiveSendErrors.get() >= 4)) {
                     rebindSocketLockedOrSwap()
                 }
 
@@ -328,9 +315,9 @@ class UdpIntercomClient(
                     scanTicks++
                 } else if (target != null) {
                     scanTicks = 0
-                    // Silence-only 350ms Hotspot wake Ping: zero extra RF traffic while talking or playing music
-                    val isIdleSilence = (now - lastMediaTxMs) >= 300L
-                    if (isIdleSilence || (aliveTick % 6 == 0)) {
+                    // Silence-only 500ms Hotspot wake Ping: zero extra RF traffic while talking or playing music
+                    val isIdleSilence = (now - lastMediaTxMs) >= 1200L
+                    if (isIdleSilence || (aliveTick % 8 == 0)) {
                         val pingPayload = ByteBuffer.allocate(8)
                             .order(ByteOrder.BIG_ENDIAN)
                             .putLong(now)
@@ -339,7 +326,7 @@ class UdpIntercomClient(
                     }
                     aliveTick++
                 }
-                try { Thread.sleep(350L) } catch (_: InterruptedException) { break }
+                try { Thread.sleep(500L) } catch (_: InterruptedException) { break }
             }
         }, "RideCom-KeepAlive").apply { start() }
     }
