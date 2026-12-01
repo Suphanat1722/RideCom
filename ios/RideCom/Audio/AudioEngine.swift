@@ -73,6 +73,8 @@ final class AudioEngine {
     private var isRunning = false
     private var wasInterrupted = false
     private var recoveryWorkItem: DispatchWorkItem?
+    private var activeInputSampleRate: Double = 0
+    private var activeInputChannels: AVAudioChannelCount = 0
     private(set) var preferBluetooth = true
     private(set) var enableHardwareVp = false
     private(set) var currentRoute: AudioRouteKind = .speaker
@@ -155,12 +157,21 @@ final class AudioEngine {
         if resetEngine {
             engine.reset()
         }
+        activeInputSampleRate = 0
+        activeInputChannels = 0
     }
 
     func switchRoute(preferBluetooth: Bool) {
         self.preferBluetooth = preferBluetooth
         do {
             try configureSession(preferBluetooth: preferBluetooth)
+            if isRunning {
+                let hwFmt = engine.inputNode.outputFormat(forBus: 0)
+                if !engine.isRunning || hwFmt.sampleRate != activeInputSampleRate || hwFmt.channelCount != activeInputChannels {
+                    stopAndDetachEngineGraph()
+                    try? startEngineGraph()
+                }
+            }
             updateRouteState()
         } catch {
             // Keep running on current route
@@ -241,6 +252,8 @@ final class AudioEngine {
         guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
             throw NSError(domain: "RideCom.AudioEngine", code: -2, userInfo: [NSLocalizedDescriptionKey: "Audio input route is temporarily unavailable"])
         }
+        activeInputSampleRate = hwFormat.sampleRate
+        activeInputChannels = hwFormat.channelCount
 
         if let existingSink = sinkNode {
             engine.detach(existingSink)
@@ -473,14 +486,18 @@ final class AudioEngine {
         guard let info = notification.userInfo,
               let reasonVal = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
               let reason = AVAudioSession.RouteChangeReason(rawValue: reasonVal),
-              reason == .newDeviceAvailable || reason == .oldDeviceUnavailable else {
+              reason == .newDeviceAvailable || reason == .oldDeviceUnavailable || reason == .override || reason == .categoryChange else {
             return
         }
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.isRunning else { return }
-            self.stopAndDetachEngineGraph()
-            try? self.startEngineGraph()
+            let hwFmt = self.engine.inputNode.outputFormat(forBus: 0)
+            let formatChanged = hwFmt.sampleRate != self.activeInputSampleRate || hwFmt.channelCount != self.activeInputChannels
+            if reason == .newDeviceAvailable || reason == .oldDeviceUnavailable || !self.engine.isRunning || formatChanged {
+                self.stopAndDetachEngineGraph()
+                try? self.startEngineGraph()
+            }
             self.updateRouteState()
         }
     }

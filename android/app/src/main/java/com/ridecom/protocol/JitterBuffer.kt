@@ -4,7 +4,7 @@ enum class JitterPreset(val label: String, val targetFrames: Int, val adaptive: 
     ULTRA_LOW("Ultra-Low (20ms)", 1, false),
     BALANCED("Balanced (40ms)", 2, false),
     STABLE("Stable (80ms)", 4, false),
-    AUTO("Auto Ride (40–100ms)", 3, true)
+    AUTO("Auto Ride (60–200ms)", 3, true)
 }
 
 sealed class PopResult {

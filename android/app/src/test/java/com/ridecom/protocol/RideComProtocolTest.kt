@@ -518,4 +518,36 @@ class RideComProtocolTest {
         }
         assertEquals(0L, jb.totalLost)
     }
+
+    @Test
+    fun peerSessionFilterRecoversAcrossWifiDropNewDhcpIpAndSameIpAppRestart() {
+        val filter = PeerSessionFilter(
+            localSenderId = 100,
+            pinnedHost = "172.20.10.2",
+            expectedPeerName = null
+        )
+
+        // Initial connect via Direct IP / Join Host without expectedPeerName
+        assertTrue(filter.shouldAccept("172.20.10.2", 200, PacketType.HELLO, "Galaxy A12", 1000L))
+        assertEquals(200, filter.lockedSenderId)
+
+        // Partner restarts RideCom on the same IP within 2s (before 8s timeout) -> immediately re-linked
+        assertTrue(filter.shouldAccept("172.20.10.2", 205, PacketType.HELLO, "Galaxy A12", 3000L))
+        assertEquals(205, filter.lockedSenderId)
+
+        // Unrelated 3rd-party device on Hotspot is still blocked while alive
+        assertFalse(filter.shouldAccept("172.20.10.9", 999, PacketType.HELLO, "Intruder", 3500L))
+
+        // Simulate >8s Wi-Fi drop (nowMs = 15000L) where Hotspot DHCP assigns a brand-new IP 172.20.10.3:
+        // 1. Intruder on 172.20.10.9 is still rejected
+        assertFalse(filter.shouldAccept("172.20.10.9", 999, PacketType.HELLO, "Intruder", 15000L))
+        // 2. Partner sending AUDIO/PING with same senderId=205 from new IP 172.20.10.3 is immediately accepted!
+        assertTrue(filter.shouldAccept("172.20.10.3", 205, PacketType.AUDIO, null, 15100L))
+        assertEquals(205, filter.lockedSenderId)
+
+        // Simulate another >8s Wi-Fi drop + partner app restart (new senderId=210) on new IP 172.20.10.4:
+        // Accepted via learnedPeerName ("Galaxy A12")!
+        assertTrue(filter.shouldAccept("172.20.10.4", 210, PacketType.HELLO, "Galaxy A12", 26000L))
+        assertEquals(210, filter.lockedSenderId)
+    }
 }

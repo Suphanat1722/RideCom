@@ -88,6 +88,10 @@ final class IntercomController: ObservableObject {
     private var voiceCodec: OpusCodec?
     private var musicCodec: OpusCodec?
     private var udpManager: UdpIntercomManager?
+    private var playbackOutBuffer: AVAudioPCMBuffer?
+    private var playbackSilenceBuffer: AVAudioPCMBuffer?
+    private var playbackVoiceScratch = [Float](repeating: 0, count: RideComProtocol.frameSamples)
+    private var playbackMusicScratch = [Float](repeating: 0, count: RideComProtocol.frameSamples)
     private let voiceTxQueue = DispatchQueue(label: "com.ridecom.voice.tx", qos: .userInteractive)
     private let musicTxQueue = DispatchQueue(label: "com.ridecom.music.tx", qos: .userInteractive)
 
@@ -162,7 +166,9 @@ final class IntercomController: ObservableObject {
 
     func refreshNetwork() {
         localIp = PeerDiscovery.getLocalWifiIp()
-        discovery.start(deviceName: deviceName)
+        if !active {
+            discovery.start(deviceName: deviceName)
+        }
     }
 
     private nonisolated func pushUnpacked(packet: RideComPacket, to targetBuffer: JitterBuffer) {
@@ -190,6 +196,11 @@ final class IntercomController: ObservableObject {
             let mCodec = try OpusCodec(bitrateBps: 44000, isMusic: true)
             voiceCodec = vCodec
             musicCodec = mCodec
+            let frameCap = AVAudioFrameCount(RideComProtocol.frameSamples)
+            let preOut = AVAudioPCMBuffer(pcmFormat: vCodec.format, frameCapacity: frameCap)!
+            preOut.frameLength = frameCap
+            playbackOutBuffer = preOut
+            playbackSilenceBuffer = vCodec.makeSilenceBuffer()
 
             voiceJitterBuffer.reset()
             voiceJitterBuffer.setPreset(jitterPreset)
@@ -307,6 +318,8 @@ final class IntercomController: ObservableObject {
         udpManager = nil
         voiceCodec = nil
         musicCodec = nil
+        playbackOutBuffer = nil
+        playbackSilenceBuffer = nil
         voiceJitterBuffer.reset()
         musicJitterBuffer.reset()
 
@@ -535,29 +548,26 @@ final class IntercomController: ObservableObject {
     }
 
     private func providePlaybackBuffer() -> AVAudioPCMBuffer {
-        guard let vCodec = voiceCodec else {
+        guard let vCodec = voiceCodec, let outBuf = playbackOutBuffer else {
+            if let sil = playbackSilenceBuffer { return sil }
             let fmt = AVAudioFormat(standardFormatWithSampleRate: RideComProtocol.sampleRate, channels: RideComProtocol.channels)!
             let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(RideComProtocol.frameSamples))!
             buf.frameLength = AVAudioFrameCount(RideComProtocol.frameSamples)
             return buf
         }
 
-        let outBuf = AVAudioPCMBuffer(
-            pcmFormat: vCodec.format,
-            frameCapacity: AVAudioFrameCount(RideComProtocol.frameSamples)
-        )!
         outBuf.frameLength = AVAudioFrameCount(RideComProtocol.frameSamples)
         if let dst = outBuf.floatChannelData?[0] {
-            dst.initialize(repeating: 0, count: RideComProtocol.frameSamples)
+            dst.update(repeating: 0, count: RideComProtocol.frameSamples)
         }
 
-        // 1. Decode Remote Voice Stream (thread-safe caller-owned scratch)
+        // 1. Decode Remote Voice Stream (zero-allocation pre-sized scratch on CoreAudio RT thread)
         var hasRemoteVoice = false
-        var voiceSamples = [Float](repeating: 0, count: RideComProtocol.frameSamples)
+        for i in 0..<RideComProtocol.frameSamples { playbackVoiceScratch[i] = 0 }
         switch voiceJitterBuffer.pop() {
         case let .frame(payload, flags):
             consecutiveVoicePlc = 0
-            if vCodec.decode(payload, into: &voiceSamples) {
+            if vCodec.decode(payload, into: &playbackVoiceScratch) {
                 hasRemoteVoice = true
                 if (flags & RideComProtocol.flagVoiceActive) != 0 {
                     stateLock.lock()
@@ -565,34 +575,34 @@ final class IntercomController: ObservableObject {
                     stateLock.unlock()
                 }
                 if !wasPlayingRemoteVoice {
-                    AudioCueMixer.applyFade(&voiceSamples, fadeIn: true)
+                    AudioCueMixer.applyFade(&playbackVoiceScratch, fadeIn: true)
                 }
                 if (flags & RideComProtocol.flagTalkspurtEnd) != 0 {
-                    AudioCueMixer.applyFade(&voiceSamples, fadeIn: false)
+                    AudioCueMixer.applyFade(&playbackVoiceScratch, fadeIn: false)
                 }
             }
         case let .fecRecovery(nextPayload):
             consecutiveVoicePlc = 0
-            if vCodec.decodeFec(nextPayload, into: &voiceSamples) {
+            if vCodec.decodeFec(nextPayload, into: &playbackVoiceScratch) {
                 hasRemoteVoice = true
                 if !wasPlayingRemoteVoice {
-                    AudioCueMixer.applyFade(&voiceSamples, fadeIn: true)
+                    AudioCueMixer.applyFade(&playbackVoiceScratch, fadeIn: true)
                 }
             }
         case .missing:
             if consecutiveVoicePlc < 4 {
                 consecutiveVoicePlc += 1
-                if vCodec.decodePlc(into: &voiceSamples) {
+                if vCodec.decodePlc(into: &playbackVoiceScratch) {
                     hasRemoteVoice = true
                     if consecutiveVoicePlc == 3 {
                         for i in 0..<RideComProtocol.frameSamples {
-                            voiceSamples[i] *= 0.80
+                            playbackVoiceScratch[i] *= 0.80
                         }
                     } else if consecutiveVoicePlc >= 4 {
                         for i in 0..<RideComProtocol.frameSamples {
-                            voiceSamples[i] *= 0.55
+                            playbackVoiceScratch[i] *= 0.55
                         }
-                        AudioCueMixer.applyFade(&voiceSamples, fadeIn: false)
+                        AudioCueMixer.applyFade(&playbackVoiceScratch, fadeIn: false)
                     }
                 }
             }
@@ -602,7 +612,7 @@ final class IntercomController: ObservableObject {
         wasPlayingRemoteVoice = hasRemoteVoice
         if hasRemoteVoice, let dst = outBuf.floatChannelData?[0] {
             for i in 0..<RideComProtocol.frameSamples {
-                var y = voiceSamples[i]
+                var y = playbackVoiceScratch[i]
                 let absY = abs(y)
                 if absY > 0.55 {
                     let sign: Float = y >= 0 ? 1.0 : -1.0
@@ -615,17 +625,17 @@ final class IntercomController: ObservableObject {
 
         // 2. Decode Remote Music Stream (PacketType.music) with Smooth Fade & Auto-Ducking
         var hasRemoteMusic = false
-        var remoteMusicSamples = [Float](repeating: 0, count: RideComProtocol.frameSamples)
+        for i in 0..<RideComProtocol.frameSamples { playbackMusicScratch[i] = 0 }
         if let mCodec = musicCodec {
             switch musicJitterBuffer.pop() {
             case let .frame(payload, flags):
                 consecutiveMusicPlc = 0
-                if mCodec.decode(payload, into: &remoteMusicSamples) {
+                if mCodec.decode(payload, into: &playbackMusicScratch) {
                     if !wasPlayingRemoteMusic {
-                        AudioCueMixer.applyFade(&remoteMusicSamples, fadeIn: true)
+                        AudioCueMixer.applyFade(&playbackMusicScratch, fadeIn: true)
                     }
                     if (flags & RideComProtocol.flagTalkspurtEnd) != 0 {
-                        AudioCueMixer.applyFade(&remoteMusicSamples, fadeIn: false)
+                        AudioCueMixer.applyFade(&playbackMusicScratch, fadeIn: false)
                     }
                     hasRemoteMusic = true
                     stateLock.lock()
@@ -634,9 +644,9 @@ final class IntercomController: ObservableObject {
                 }
             case let .fecRecovery(nextPayload):
                 consecutiveMusicPlc = 0
-                if mCodec.decodeFec(nextPayload, into: &remoteMusicSamples) {
+                if mCodec.decodeFec(nextPayload, into: &playbackMusicScratch) {
                     if !wasPlayingRemoteMusic {
-                        AudioCueMixer.applyFade(&remoteMusicSamples, fadeIn: true)
+                        AudioCueMixer.applyFade(&playbackMusicScratch, fadeIn: true)
                     }
                     hasRemoteMusic = true
                     stateLock.lock()
@@ -646,14 +656,14 @@ final class IntercomController: ObservableObject {
             case .missing:
                 if consecutiveMusicPlc < 6 {
                     consecutiveMusicPlc += 1
-                    if mCodec.decodePlc(into: &remoteMusicSamples) {
+                    if mCodec.decodePlc(into: &playbackMusicScratch) {
                         if consecutiveMusicPlc >= 4 {
                             let taper: Float = consecutiveMusicPlc == 4 ? 0.78 : (consecutiveMusicPlc == 5 ? 0.52 : 0.26)
                             for i in 0..<RideComProtocol.frameSamples {
-                                remoteMusicSamples[i] *= taper
+                                playbackMusicScratch[i] *= taper
                             }
                             if consecutiveMusicPlc >= 6 {
-                                AudioCueMixer.applyFade(&remoteMusicSamples, fadeIn: false)
+                                AudioCueMixer.applyFade(&playbackMusicScratch, fadeIn: false)
                             }
                         }
                         hasRemoteMusic = true
@@ -682,10 +692,10 @@ final class IntercomController: ObservableObject {
             if prevDuck < 0.999 || rxMusicDuckGain < 0.999 {
                 let invLen: Float = 1.0 / Float(RideComProtocol.frameSamples)
                 for i in 0..<RideComProtocol.frameSamples {
-                    remoteMusicSamples[i] *= prevDuck + (rxMusicDuckGain - prevDuck) * (Float(i) * invLen)
+                    playbackMusicScratch[i] *= prevDuck + (rxMusicDuckGain - prevDuck) * (Float(i) * invLen)
                 }
             }
-            MusicSharer.mix(remoteMusicSamples, into: outBuf)
+            MusicSharer.mix(playbackMusicScratch, into: outBuf)
         }
 
         if let localMusic = musicSharer.nextFrame() {

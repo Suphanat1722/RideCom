@@ -31,6 +31,9 @@ internal class PeerSessionFilter(
         private set
     var lastPeerRxMs: Long = 0L
         private set
+    private var lastKnownSenderId: Int? = null
+    private var lastKnownPeerIp: String? = null
+    private var learnedPeerName: String? = expectedPeerName?.trim()?.takeIf { it.isNotEmpty() }
 
     fun isSessionAlive(nowMs: Long): Boolean =
         lockedSenderId != null && lastPeerRxMs > 0L && (nowMs - lastPeerRxMs) < sessionTimeoutMs
@@ -44,27 +47,43 @@ internal class PeerSessionFilter(
     ): Boolean {
         if (pktSenderId == localSenderId) return false
 
+        val cleanPeerName = pktPeerName?.trim()?.takeIf { it.isNotEmpty() }
+        val targetExpectedName = learnedPeerName ?: expectedPeerName?.trim()?.takeIf { it.isNotEmpty() }
+
         val alive = isSessionAlive(nowMs)
         if (alive) {
             if (pktSenderId != lockedSenderId) {
-                return false
+                // Allow immediate re-handshake if our already-locked partner restarted their app on the same IP/name
+                val isKnownPartnerRestart = pktType == PacketType.HELLO &&
+                    lastKnownPeerIp != null && srcIp == lastKnownPeerIp &&
+                    (targetExpectedName == null || (cleanPeerName != null && cleanPeerName.equals(targetExpectedName, ignoreCase = true)))
+                if (!isKnownPartnerRestart) {
+                    return false
+                }
+                lockedSenderId = pktSenderId
+                lastKnownSenderId = pktSenderId
             }
             if (pktType == PacketType.BYE) {
                 lockedSenderId = null
+                lastKnownSenderId = null
+                lastKnownPeerIp = null
                 lastPeerRxMs = 0L
             } else {
                 lastPeerRxMs = nowMs
+                if (srcIp.isNotBlank()) lastKnownPeerIp = srcIp
+                if (cleanPeerName != null) learnedPeerName = cleanPeerName
             }
             return true
         }
 
-        // Not currently in an active session (initial connect or timed out)
-        if (!pinnedHost.isNullOrBlank()) {
-            val matchesPinnedIp = (srcIp == pinnedHost)
-            val matchesExpectedName = !expectedPeerName.isNullOrBlank() &&
+        // Not currently in an active session (initial connect or timed out after Wi-Fi drop)
+        val matchesPreviousSessionSender = (lastKnownSenderId != null && pktSenderId == lastKnownSenderId)
+        if (!pinnedHost.isNullOrBlank() && !matchesPreviousSessionSender) {
+            val matchesPinnedIp = (srcIp == pinnedHost) || (lastKnownPeerIp != null && srcIp == lastKnownPeerIp)
+            val matchesExpectedName = !targetExpectedName.isNullOrBlank() &&
                 (pktType == PacketType.HELLO || pktType == PacketType.HELLO_ACK) &&
-                !pktPeerName.isNullOrBlank() &&
-                pktPeerName.equals(expectedPeerName, ignoreCase = true)
+                cleanPeerName != null &&
+                cleanPeerName.equals(targetExpectedName, ignoreCase = true)
             if (!matchesPinnedIp && !matchesExpectedName) {
                 return false
             }
@@ -72,17 +91,25 @@ internal class PeerSessionFilter(
 
         if (pktType == PacketType.BYE) {
             lockedSenderId = null
+            lastKnownSenderId = null
+            lastKnownPeerIp = null
             lastPeerRxMs = 0L
             return true
         }
 
         lockedSenderId = pktSenderId
+        lastKnownSenderId = pktSenderId
+        if (srcIp.isNotBlank()) lastKnownPeerIp = srcIp
+        if (cleanPeerName != null) learnedPeerName = cleanPeerName
         lastPeerRxMs = nowMs
         return true
     }
 
     fun reset() {
         lockedSenderId = null
+        lastKnownSenderId = null
+        lastKnownPeerIp = null
+        learnedPeerName = expectedPeerName?.trim()?.takeIf { it.isNotEmpty() }
         lastPeerRxMs = 0L
     }
 }
@@ -96,13 +123,16 @@ class UdpIntercomClient(
     private val txMusicSeq = AtomicInteger(0)
     private val running = AtomicBoolean(false)
 
+    @Volatile
     private var socket: DatagramSocket? = null
+    private val socketSwapLock = Any()
     private var rxThread: Thread? = null
     private var keepAliveThread: Thread? = null
     private var sessionFilter: PeerSessionFilter = PeerSessionFilter(senderId)
     @Volatile
     private var realGatewayIp: String? = null
     private var lastObservedLocalIp: String? = null
+    private val pendingSocketRebind = AtomicBoolean(false)
     private val consecutiveSendErrors = AtomicInteger(0)
     @Volatile
     private var lastMediaTxMs: Long = 0L
@@ -141,8 +171,8 @@ class UdpIntercomClient(
         sock.soTimeout = 500
         sock.sendBufferSize = 262144
         sock.receiveBufferSize = 262144
-        // DSCP AF41 / WMM AC_VI: high video/interactive priority without starving EAPOL GTK frames in AC_VO
-        sock.trafficClass = 0x88
+        // Keep default Best-Effort IP_TOS (0x00 / WMM AC_BE, TXOP=0) so 2.4GHz Wi-Fi never enters
+        // WMM U-APSD/TXOP bursts or interferes with 10-minute WPA2 GTK rekeys during BT SCO calls.
         sock.bind(InetSocketAddress(this.bindPort))
         return sock
     }
@@ -152,15 +182,31 @@ class UdpIntercomClient(
         realGatewayIp = trimmed
     }
 
-    private fun rebindSocketLockedOrSwap() {
-        val oldSock = socket
-        try {
-            oldSock?.close()
-        } catch (_: Throwable) {}
-        try {
-            socket = createAndBindSocket()
-            consecutiveSendErrors.set(0)
-        } catch (_: Throwable) {}
+    fun onWifiReconnected(gwIp: String?) {
+        updateGatewayHint(gwIp)
+        pendingSocketRebind.set(true)
+    }
+
+    private fun rebindSocketLockedOrSwap(): Boolean {
+        synchronized(socketSwapLock) {
+            if (!running.get()) return false
+            val oldSock = socket
+            socket = null
+            try {
+                oldSock?.close()
+            } catch (_: Throwable) {}
+            for (attempt in 0 until 3) {
+                if (!running.get()) return false
+                try {
+                    socket = createAndBindSocket()
+                    consecutiveSendErrors.set(0)
+                    return true
+                } catch (_: Throwable) {
+                    try { Thread.sleep(60L) } catch (_: InterruptedException) { return false }
+                }
+            }
+            return false
+        }
     }
 
     fun start(
@@ -178,6 +224,7 @@ class UdpIntercomClient(
         peerPort = targetPort
         synchronized(voiceTxLock) { recentVoiceFrames.clear() }
         consecutiveSendErrors.set(0)
+        pendingSocketRebind.set(false)
         lastMediaTxMs = 0L
         lastObservedLocalIp = PeerDiscovery.getLocalWifiIp()
         synchronized(musicTxLock) {
@@ -197,7 +244,12 @@ class UdpIntercomClient(
             val buf = ByteArray(1500)
             val dgram = DatagramPacket(buf, buf.size)
             while (running.get()) {
-                val activeSock = socket ?: break
+                val activeSock = socket
+                if (activeSock == null || activeSock.isClosed) {
+                    if (!running.get()) break
+                    try { Thread.sleep(40L) } catch (_: InterruptedException) { break }
+                    continue
+                }
                 try {
                     activeSock.receive(dgram)
                     val packet = RideComPacket.decode(dgram.data, dgram.length) ?: continue
@@ -283,19 +335,30 @@ class UdpIntercomClient(
             val helloBytes = localName.toByteArray(Charsets.UTF_8)
             var scanTicks = 0
             var aliveTick = 0
+            var ipPollTick = 0
             while (running.get()) {
                 val now = SystemClock.elapsedRealtime()
                 val alive = sessionFilter.isSessionAlive(now)
                 val target = peerAddress
-                val currentLocalIp = PeerDiscovery.getLocalWifiIp()
-                val ipChanged = currentLocalIp != null && currentLocalIp != lastObservedLocalIp
-                if (ipChanged) {
-                    lastObservedLocalIp = currentLocalIp
+
+                ipPollTick++
+                val shouldPollIp = pendingSocketRebind.get() || (if (alive) (ipPollTick % 4 == 0) else (ipPollTick % 2 == 0))
+                if (shouldPollIp) {
+                    val currentLocalIp = PeerDiscovery.getLocalWifiIp()
+                    if (currentLocalIp != lastObservedLocalIp) {
+                        val regainedOrRoamed = (currentLocalIp != null && currentLocalIp != lastObservedLocalIp)
+                        lastObservedLocalIp = currentLocalIp
+                        if (regainedOrRoamed) {
+                            pendingSocketRebind.set(true)
+                        }
+                    }
                 }
 
-                // Never swap or rebind socket while live packets are flowing; only recover when offline.
-                if (!alive && (ipChanged || consecutiveSendErrors.get() >= 4)) {
-                    rebindSocketLockedOrSwap()
+                val forceRebind = pendingSocketRebind.compareAndSet(true, false)
+                if (forceRebind || (!alive && (socket == null || socket?.isClosed == true || consecutiveSendErrors.get() >= 3))) {
+                    if (rebindSocketLockedOrSwap() && target != null) {
+                        sendControlTo(PacketType.HELLO, helloBytes, target, peerPort)
+                    }
                 }
 
                 if (!alive) {
@@ -304,8 +367,7 @@ class UdpIntercomClient(
                         if (target != null) {
                             sendControlTo(PacketType.HELLO, helloBytes, target, peerPort)
                         }
-                        val allowSubnetBroadcast = (normalizedTarget == null) ||
-                            (!sessionFilter.expectedPeerName.isNullOrBlank() && scanTicks >= 4)
+                        val allowSubnetBroadcast = (normalizedTarget == null) || (scanTicks >= 4)
                         if (allowSubnetBroadcast) {
                             for (bcastAddr in discoverBroadcastTargets()) {
                                 sendControlTo(PacketType.HELLO, helloBytes, bcastAddr, bindPort)
@@ -315,9 +377,9 @@ class UdpIntercomClient(
                     scanTicks++
                 } else if (target != null) {
                     scanTicks = 0
-                    // Silence-only 500ms Hotspot wake Ping: zero extra RF traffic while talking or playing music
-                    val isIdleSilence = (now - lastMediaTxMs) >= 1200L
-                    if (isIdleSilence || (aliveTick % 8 == 0)) {
+                    // Low-overhead 2.0s idle Ping keeps NAT/ARP alive while minimizing 2.4GHz Wi-Fi/BT SCO airtime
+                    val isIdleSilence = (now - lastMediaTxMs) >= 1800L
+                    if ((isIdleSilence && aliveTick % 4 == 0) || (aliveTick % 12 == 0)) {
                         val pingPayload = ByteBuffer.allocate(8)
                             .order(ByteOrder.BIG_ENDIAN)
                             .putLong(now)

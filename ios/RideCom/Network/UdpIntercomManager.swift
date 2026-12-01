@@ -20,16 +20,21 @@ final class UdpIntercomManager {
 
     private var pinnedPeerIp: String?
     private var expectedPeerName: String?
+    private var learnedPeerName: String?
     private var lockedSenderId: UInt16?
+    private var lastKnownSenderId: UInt16?
+    private var lastKnownPeerIp: String?
     private var peerIp: String?
     private var peerPort: UInt16
     private var peerName: String = ""
     private var lastPeerRxMs: Double = 0
     private var rttMs: Int = 0
     private var lastObservedLocalIp: String?
+    private var pendingSocketRebind = false
     private var consecutiveSendErrors: Int = 0
     private var keepAliveScanTicks: Int = 0
     private var keepAliveOnlineTicks: Int = 0
+    private var ipPollTicks: Int = 0
     private var lastMediaTxMs: Double = 0
 
     private let rxQueue = DispatchQueue(label: "com.ridecom.udp.rx", qos: .userInteractive)
@@ -64,9 +69,13 @@ final class UdpIntercomManager {
         self.recentMusicFrames.removeAll(keepingCapacity: true)
         self.pendingCoalescedMusic = nil
         self.lockedSenderId = nil
+        self.lastKnownSenderId = nil
+        self.lastKnownPeerIp = nil
+        self.pendingSocketRebind = false
         self.consecutiveSendErrors = 0
         self.keepAliveScanTicks = 0
         self.keepAliveOnlineTicks = 0
+        self.ipPollTicks = 0
         self.lastMediaTxMs = 0
         self.lastObservedLocalIp = PeerDiscovery.getLocalWifiIp()
         let trimmedTarget = targetHost?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -80,7 +89,9 @@ final class UdpIntercomManager {
             self.peerPort = targetPort
         }
         let trimmedExpected = expectedPeerName?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.expectedPeerName = (trimmedExpected?.isEmpty == false) ? trimmedExpected : nil
+        let validExpected = (trimmedExpected?.isEmpty == false) ? trimmedExpected : nil
+        self.expectedPeerName = validExpected
+        self.learnedPeerName = validExpected
         lock.unlock()
 
         rxQueue.async { [weak self] in
@@ -88,7 +99,7 @@ final class UdpIntercomManager {
         }
 
         let timer = DispatchSource.makeTimerSource(queue: keepAliveQueue)
-        timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(600))
+        timer.schedule(deadline: .now() + .milliseconds(300), repeating: .milliseconds(1000))
         timer.setEventHandler { [weak self] in
             self?.sendKeepAliveTick()
         }
@@ -248,6 +259,10 @@ final class UdpIntercomManager {
         recentMusicFrames.removeAll(keepingCapacity: false)
         pendingCoalescedMusic = nil
         lockedSenderId = nil
+        lastKnownSenderId = nil
+        lastKnownPeerIp = nil
+        learnedPeerName = nil
+        pendingSocketRebind = false
         lock.unlock()
 
         keepAliveTimer?.cancel()
@@ -312,17 +327,33 @@ final class UdpIntercomManager {
                 ? String(data: packet.payload, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 : nil
 
+            let cleanPeerName = pktPeerName?.isEmpty == false ? pktPeerName : nil
+
             lock.lock()
+            let targetExpectedName = learnedPeerName ?? expectedPeerName
             let wasAlive = lockedSenderId != nil && lastPeerRxMs > 0 && (nowMs - lastPeerRxMs) < 8000.0
             var accepted = false
             if wasAlive {
                 if packet.senderId == lockedSenderId {
                     accepted = true
+                } else if packet.type == .hello,
+                          let knownIp = lastKnownPeerIp,
+                          srcIp == knownIp,
+                          (targetExpectedName == nil || (cleanPeerName != nil && cleanPeerName!.caseInsensitiveCompare(targetExpectedName!) == .orderedSame)) {
+                    lockedSenderId = packet.senderId
+                    lastKnownSenderId = packet.senderId
+                    accepted = true
+                }
+                if accepted {
                     if packet.type == .bye {
                         lockedSenderId = nil
+                        lastKnownSenderId = nil
+                        lastKnownPeerIp = nil
                         lastPeerRxMs = 0
                     } else {
                         lastPeerRxMs = nowMs
+                        if !srcIp.isEmpty { lastKnownPeerIp = srcIp }
+                        if let cn = cleanPeerName { learnedPeerName = cn }
                         if peerIp == nil || peerIp != srcIp || peerPort != srcPort {
                             peerIp = srcIp
                             peerPort = srcPort
@@ -330,14 +361,14 @@ final class UdpIntercomManager {
                     }
                 }
             } else {
+                let matchesPreviousSender = (lastKnownSenderId != nil && packet.senderId == lastKnownSenderId)
                 var matchesPin = true
-                if let pinned = pinnedPeerIp, !pinned.isEmpty {
-                    let sameIp = (srcIp == pinned)
+                if let pinned = pinnedPeerIp, !pinned.isEmpty, !matchesPreviousSender {
+                    let sameIp = (srcIp == pinned) || (lastKnownPeerIp != nil && srcIp == lastKnownPeerIp)
                     let sameExpectedName: Bool
-                    if let expected = expectedPeerName,
+                    if let expected = targetExpectedName,
                        !expected.isEmpty,
-                       let incomingName = pktPeerName,
-                       !incomingName.isEmpty,
+                       let incomingName = cleanPeerName,
                        (packet.type == .hello || packet.type == .helloAck) {
                         sameExpectedName = incomingName.caseInsensitiveCompare(expected) == .orderedSame
                     } else {
@@ -349,9 +380,14 @@ final class UdpIntercomManager {
                     accepted = true
                     if packet.type == .bye {
                         lockedSenderId = nil
+                        lastKnownSenderId = nil
+                        lastKnownPeerIp = nil
                         lastPeerRxMs = 0
                     } else {
                         lockedSenderId = packet.senderId
+                        lastKnownSenderId = packet.senderId
+                        if !srcIp.isEmpty { lastKnownPeerIp = srcIp }
+                        if let cn = cleanPeerName { learnedPeerName = cn }
                         lastPeerRxMs = nowMs
                         peerIp = srcIp
                         peerPort = srcPort
@@ -423,24 +459,39 @@ final class UdpIntercomManager {
     }
 
     private func sendKeepAliveTick() {
-        let currentLocalIp = PeerDiscovery.getLocalWifiIp()
         lock.lock()
         guard isRunning, sockFd >= 0 else {
             lock.unlock()
             return
         }
+        ipPollTicks += 1
         let nowCheck = ProcessInfo.processInfo.systemUptime * 1000.0
         let currentlyAlive = lockedSenderId != nil && lastPeerRxMs > 0 && (nowCheck - lastPeerRxMs) < 8000.0
-        let ipChanged = (currentLocalIp != nil && currentLocalIp != lastObservedLocalIp)
-        if ipChanged {
-            lastObservedLocalIp = currentLocalIp
+        let shouldPollIp = pendingSocketRebind || !currentlyAlive || (ipPollTicks % 2 == 0)
+        lock.unlock()
+
+        if shouldPollIp {
+            let currentLocalIp = PeerDiscovery.getLocalWifiIp()
+            lock.lock()
+            if currentLocalIp != lastObservedLocalIp {
+                let regainedOrRoamed = (currentLocalIp != nil && currentLocalIp != lastObservedLocalIp)
+                lastObservedLocalIp = currentLocalIp
+                if regainedOrRoamed {
+                    pendingSocketRebind = true
+                }
+            }
+            lock.unlock()
         }
-        // Only recreate BSD socket when offline so live calls are never interrupted.
-        let needsRebind = !currentlyAlive && (ipChanged || consecutiveSendErrors >= 4)
+
+        lock.lock()
+        let forceRebind = pendingSocketRebind
+        if pendingSocketRebind { pendingSocketRebind = false }
+        let needsRebind = forceRebind || (!currentlyAlive && consecutiveSendErrors >= 3)
         lock.unlock()
 
         if needsRebind {
             rebindSocketIfNeeded()
+            sendControl(type: .hello, payload: Data(localName.utf8))
         }
 
         lock.lock()
@@ -452,11 +503,10 @@ final class UdpIntercomManager {
         let alive = lockedSenderId != nil && lastPeerRxMs > 0 && (nowMs - lastPeerRxMs) < 8000.0
         let currentPeerIp = peerIp
         let hasPinnedIp = (pinnedPeerIp != nil && !(pinnedPeerIp?.isEmpty ?? true))
-        let hasExpectedName = (expectedPeerName != nil && !(expectedPeerName?.isEmpty ?? true))
         let fd = sockFd
         let scanTicks = keepAliveScanTicks
         let onlineTicks = keepAliveOnlineTicks
-        let isIdleSilence = (nowMs - lastMediaTxMs) >= 1200.0
+        let isIdleSilence = (nowMs - lastMediaTxMs) >= 1800.0
         if !alive {
             keepAliveScanTicks += 1
             keepAliveOnlineTicks = 0
@@ -467,28 +517,26 @@ final class UdpIntercomManager {
         lock.unlock()
 
         if !alive {
-            if scanTicks % 2 == 0 {
-                let helloData = Data(localName.utf8)
-                if let ip = currentPeerIp, !ip.isEmpty {
-                    sendControl(type: .hello, payload: helloData)
-                }
-                let allowBroadcast = !hasPinnedIp || (hasExpectedName && scanTicks >= 4)
-                if allowBroadcast {
-                    let targets = PeerDiscovery.getBroadcastTargets()
-                    if !targets.isEmpty {
-                        let pkt = RideComPacket(
-                            type: .hello,
-                            senderId: senderId,
-                            timestampMs: currentUptimeMs32(),
-                            payload: helloData
-                        ).encode()
-                        for targetIp in targets where targetIp != currentPeerIp {
-                            sendRaw(pkt, toIp: targetIp, port: port, fd: fd)
-                        }
+            let helloData = Data(localName.utf8)
+            if let ip = currentPeerIp, !ip.isEmpty {
+                sendControl(type: .hello, payload: helloData)
+            }
+            let allowBroadcast = !hasPinnedIp || scanTicks >= 2
+            if allowBroadcast {
+                let targets = PeerDiscovery.getBroadcastTargets()
+                if !targets.isEmpty {
+                    let pkt = RideComPacket(
+                        type: .hello,
+                        senderId: senderId,
+                        timestampMs: currentUptimeMs32(),
+                        payload: helloData
+                    ).encode()
+                    for targetIp in targets where targetIp != currentPeerIp {
+                        sendRaw(pkt, toIp: targetIp, port: port, fd: fd)
                     }
                 }
             }
-        } else if currentPeerIp != nil && (isIdleSilence || onlineTicks % 8 == 0) {
+        } else if currentPeerIp != nil && ((isIdleSilence && onlineTicks % 2 == 0) || onlineTicks % 6 == 0) {
             var nowBE = Int64(nowMs).bigEndian
             let payload = withUnsafeBytes(of: &nowBE) { Data($0) }
             sendControl(type: .ping, payload: payload)

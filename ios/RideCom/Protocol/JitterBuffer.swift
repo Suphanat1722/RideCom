@@ -4,7 +4,7 @@ enum JitterPreset: String, CaseIterable, Identifiable {
     case ultraLow = "Ultra-Low (20ms)"
     case balanced = "Balanced (40ms)"
     case stable = "Stable (80ms)"
-    case auto = "Auto Ride (40–100ms)"
+    case auto = "Auto Ride (60–200ms)"
 
     var id: String { rawValue }
 

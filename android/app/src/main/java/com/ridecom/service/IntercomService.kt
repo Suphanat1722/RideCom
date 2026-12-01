@@ -11,6 +11,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjectionManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -81,6 +85,7 @@ class IntercomService : Service() {
     private class MusicTxTask(val pcm: ShortArray?)
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var passiveWifiCallback: ConnectivityManager.NetworkCallback? = null
 
     private val musicTxQueue = ArrayBlockingQueue<MusicTxTask>(16)
     private var musicTxThread: Thread? = null
@@ -836,9 +841,44 @@ class IntercomService : Service() {
                 setReferenceCounted(false)
                 acquire()
             }
+
+        // Strictly passive Wi-Fi observer (never calls requestNetwork or bindSocket) so if OEM Wi-Fi
+        // briefly drops and re-associates, RideCom rebinds its UDP socket and reconnects in <250ms.
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .build()
+            var sawInitialWifi = false
+            var wifiLost = false
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    if (!sawInitialWifi && !wifiLost) {
+                        sawInitialWifi = true
+                        return
+                    }
+                    wifiLost = false
+                    val gw = PeerDiscovery.getDefaultGatewayIp(this@IntercomService)
+                    udpClient?.onWifiReconnected(gw)
+                }
+
+                override fun onLost(network: Network) {
+                    wifiLost = true
+                }
+            }
+            passiveWifiCallback = cb
+            cm.registerNetworkCallback(req, cb)
+        } catch (_: Throwable) {}
     }
 
     private fun releaseLocks() {
+        passiveWifiCallback?.let { cb ->
+            try {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                cm.unregisterNetworkCallback(cb)
+            } catch (_: Throwable) {}
+        }
+        passiveWifiCallback = null
         try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Throwable) {}
         wakeLock = null
     }

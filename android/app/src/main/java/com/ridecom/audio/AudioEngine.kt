@@ -262,16 +262,27 @@ class AudioEngine(private val context: Context) {
         return currentRoute
     }
 
+    private fun isRelevantRouteDevice(devices: Array<out AudioDeviceInfo>?): Boolean {
+        if (devices.isNullOrEmpty()) return false
+        return devices.any {
+            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+        }
+    }
+
     private fun registerDeviceCallback() {
         val cb = object : AudioDeviceCallback() {
             override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
-                if (running.get() && configureAudioRouting(preferBluetooth)) {
+                if (running.get() && isRelevantRouteDevice(addedDevices) && configureAudioRouting(preferBluetooth)) {
                     routeChangeListener?.invoke(currentRoute)
                 }
             }
 
             override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
-                if (running.get() && configureAudioRouting(preferBluetooth)) {
+                if (running.get() && isRelevantRouteDevice(removedDevices) && configureAudioRouting(preferBluetooth)) {
                     routeChangeListener?.invoke(currentRoute)
                 }
             }

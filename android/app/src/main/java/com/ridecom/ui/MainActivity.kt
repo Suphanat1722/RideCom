@@ -35,7 +35,9 @@ class MainActivity : ComponentActivity() {
         IntercomService.hydratePrefs(prefs)
 
         peerDiscovery = PeerDiscovery(this)
-        peerDiscovery.start(prefs.deviceName)
+        if (!IntercomService.state.value.active) {
+            peerDiscovery.start(prefs.deviceName)
+        }
 
         val colorScheme = darkColorScheme(
             primary = Color(0xFF00E676),

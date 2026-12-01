@@ -6,16 +6,8 @@ extern int opus_encoder_ctl(void *st, int request, ...);
 
 void ridecom_configure_voice_socket_qos(int fd) {
     if (fd < 0) return;
-#ifdef SO_NET_SERVICE_TYPE
-#ifdef NET_SERVICE_TYPE_VI
-    int svc = NET_SERVICE_TYPE_VI;
-#else
-    int svc = NET_SERVICE_TYPE_VO;
-#endif
-    setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svc, (socklen_t)sizeof(svc));
-#endif
-    int tos = 0x88; /* DSCP AF41 (34) / WMM AC_VI */
-    setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, (socklen_t)sizeof(tos));
+    /* Keep default Best-Effort IP_TOS (0x00 / WMM AC_BE, TXOP=0) on Personal Hotspot
+       so 2.4GHz Wi-Fi + Bluetooth HFP SCO never enter WMM TXOP/U-APSD contention. */
     int buf_sz = 262144;
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, (socklen_t)sizeof(buf_sz));
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, (socklen_t)sizeof(buf_sz));
