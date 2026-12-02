@@ -104,6 +104,7 @@ final class PeerDiscovery: ObservableObject {
         defer { freeifaddrs(ifaddr) }
 
         var bridgeIp: String?
+        var wifiIp: String?
         var fallback: String?
         var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
         while let current = ptr {
@@ -117,9 +118,9 @@ final class PeerDiscovery: ObservableObject {
                 if getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostBuffer, socklen_t(hostBuffer.count), nil, 0, NI_NUMERICHOST) == 0 {
                     let ip = String(cString: hostBuffer)
                     if name.hasPrefix("bridge") {
-                        bridgeIp = ip
+                        if bridgeIp == nil { bridgeIp = ip }
                     } else if name == "en0" {
-                        return ip
+                        if wifiIp == nil { wifiIp = ip }
                     } else if !name.hasPrefix("pdp_ip") && !name.hasPrefix("utun") && fallback == nil {
                         fallback = ip
                     }
@@ -127,7 +128,7 @@ final class PeerDiscovery: ObservableObject {
             }
             ptr = current.pointee.ifa_next
         }
-        return bridgeIp ?? fallback
+        return bridgeIp ?? wifiIp ?? fallback
     }
 
     /// Computes exact subnet broadcast addresses (including iPhone Hotspot 172.20.10.15 /28 and Android /24)

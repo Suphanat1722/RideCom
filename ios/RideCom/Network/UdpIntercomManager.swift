@@ -31,6 +31,7 @@ final class UdpIntercomManager {
     private var rttMs: Int = 0
     private var lastObservedLocalIp: String?
     private var pendingSocketRebind = false
+    private var roamedAtMs: Double = 0
     private var consecutiveSendErrors: Int = 0
     private var keepAliveScanTicks: Int = 0
     private var keepAliveOnlineTicks: Int = 0
@@ -72,6 +73,7 @@ final class UdpIntercomManager {
         self.lastKnownSenderId = nil
         self.lastKnownPeerIp = nil
         self.pendingSocketRebind = false
+        self.roamedAtMs = 0
         self.consecutiveSendErrors = 0
         self.keepAliveScanTicks = 0
         self.keepAliveOnlineTicks = 0
@@ -263,6 +265,7 @@ final class UdpIntercomManager {
         lastKnownPeerIp = nil
         learnedPeerName = nil
         pendingSocketRebind = false
+        roamedAtMs = 0
         lock.unlock()
 
         keepAliveTimer?.cancel()
@@ -467,9 +470,12 @@ final class UdpIntercomManager {
         ipPollTicks += 1
         let nowCheck = ProcessInfo.processInfo.systemUptime * 1000.0
         let currentlyAlive = lockedSenderId != nil && lastPeerRxMs > 0 && (nowCheck - lastPeerRxMs) < 8000.0
+        let rxSilenceMs = (lastPeerRxMs > 0) ? (nowCheck - lastPeerRxMs) : Double.greatestFiniteMagnitude
+        let rxHealthy = currentlyAlive && rxSilenceMs < 2500.0 && consecutiveSendErrors < 2
         let shouldPollIp = pendingSocketRebind || !currentlyAlive || (ipPollTicks % 2 == 0)
         lock.unlock()
 
+        var ipJustRoamed = false
         if shouldPollIp {
             let currentLocalIp = PeerDiscovery.getLocalWifiIp()
             lock.lock()
@@ -478,20 +484,50 @@ final class UdpIntercomManager {
                 lastObservedLocalIp = currentLocalIp
                 if regainedOrRoamed {
                     pendingSocketRebind = true
+                    roamedAtMs = nowCheck
+                    ipJustRoamed = true
                 }
             }
             lock.unlock()
         }
 
         lock.lock()
-        let forceRebind = pendingSocketRebind
-        if pendingSocketRebind { pendingSocketRebind = false }
-        let needsRebind = forceRebind || (!currentlyAlive && consecutiveSendErrors >= 3)
+        var forceRebind = false
+        if pendingSocketRebind {
+            if !rxHealthy {
+                pendingSocketRebind = false
+                forceRebind = true
+            } else if (nowCheck - roamedAtMs) >= 3000.0 {
+                pendingSocketRebind = false
+            }
+        }
+        let needsRebind = forceRebind || (!currentlyAlive && consecutiveSendErrors >= 3) || (consecutiveSendErrors >= 4)
         lock.unlock()
 
         if needsRebind {
             rebindSocketIfNeeded()
-            sendControl(type: .hello, payload: Data(localName.utf8))
+        }
+        if needsRebind || ipJustRoamed {
+            lock.lock()
+            let helloIp = peerIp
+            let helloFd = sockFd
+            lock.unlock()
+            let helloData = Data(localName.utf8)
+            if helloIp != nil {
+                sendControl(type: .hello, payload: helloData)
+            }
+            let helloTargets = PeerDiscovery.getBroadcastTargets()
+            if helloFd >= 0 && !helloTargets.isEmpty {
+                let pkt = RideComPacket(
+                    type: .hello,
+                    senderId: senderId,
+                    timestampMs: currentUptimeMs32(),
+                    payload: helloData
+                ).encode()
+                for targetIp in helloTargets where targetIp != helloIp {
+                    sendRaw(pkt, toIp: targetIp, port: port, fd: helloFd)
+                }
+            }
         }
 
         lock.lock()

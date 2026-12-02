@@ -125,7 +125,7 @@ public sealed class MainForm : Form
 
     public MainForm()
     {
-        Text = "RideCom HUD Cockpit — Windows PC (v1.3.0)";
+        Text = "RideCom HUD Cockpit — Windows PC (v1.3.1)";
         ClientSize = new Size(468, 668);
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
@@ -150,7 +150,7 @@ public sealed class MainForm : Form
 
         var badge = new Label
         {
-            Text = "v1.3.0 • DUAL-STREAM 48kHz",
+            Text = "v1.3.1 • DUAL-STREAM 48kHz",
             Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
             ForeColor = NeonCyan,
             Location = new Point(250, y + 5),

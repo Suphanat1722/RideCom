@@ -133,6 +133,8 @@ class UdpIntercomClient(
     private var realGatewayIp: String? = null
     private var lastObservedLocalIp: String? = null
     private val pendingSocketRebind = AtomicBoolean(false)
+    @Volatile
+    private var roamedAtMs: Long = 0L
     private val consecutiveSendErrors = AtomicInteger(0)
     @Volatile
     private var lastMediaTxMs: Long = 0L
@@ -184,6 +186,7 @@ class UdpIntercomClient(
 
     fun onWifiReconnected(gwIp: String?) {
         updateGatewayHint(gwIp)
+        roamedAtMs = SystemClock.elapsedRealtime()
         pendingSocketRebind.set(true)
     }
 
@@ -225,6 +228,7 @@ class UdpIntercomClient(
         synchronized(voiceTxLock) { recentVoiceFrames.clear() }
         consecutiveSendErrors.set(0)
         pendingSocketRebind.set(false)
+        roamedAtMs = 0L
         lastMediaTxMs = 0L
         lastObservedLocalIp = PeerDiscovery.getLocalWifiIp()
         synchronized(musicTxLock) {
@@ -339,7 +343,10 @@ class UdpIntercomClient(
             while (running.get()) {
                 val now = SystemClock.elapsedRealtime()
                 val alive = sessionFilter.isSessionAlive(now)
+                val rxSilenceMs = if (lastPeerRxMs > 0L) (now - lastPeerRxMs) else Long.MAX_VALUE
+                val rxHealthy = alive && rxSilenceMs < 2500L && consecutiveSendErrors.get() < 2
                 val target = peerAddress
+                var ipJustRoamed = false
 
                 ipPollTick++
                 val shouldPollIp = pendingSocketRebind.get() || (if (alive) (ipPollTick % 4 == 0) else (ipPollTick % 2 == 0))
@@ -349,15 +356,30 @@ class UdpIntercomClient(
                         val regainedOrRoamed = (currentLocalIp != null && currentLocalIp != lastObservedLocalIp)
                         lastObservedLocalIp = currentLocalIp
                         if (regainedOrRoamed) {
+                            roamedAtMs = now
                             pendingSocketRebind.set(true)
+                            ipJustRoamed = true
                         }
                     }
                 }
 
-                val forceRebind = pendingSocketRebind.compareAndSet(true, false)
-                if (forceRebind || (!alive && (socket == null || socket?.isClosed == true || consecutiveSendErrors.get() >= 3))) {
-                    if (rebindSocketLockedOrSwap() && target != null) {
+                var forceRebind = false
+                if (pendingSocketRebind.get()) {
+                    if (!rxHealthy) {
+                        forceRebind = pendingSocketRebind.compareAndSet(true, false)
+                    } else if (roamedAtMs > 0L && (now - roamedAtMs) >= 3000L) {
+                        pendingSocketRebind.set(false)
+                    }
+                }
+                val sockClosed = (socket == null || socket?.isClosed == true)
+                val needsRebind = forceRebind || (!alive && (sockClosed || consecutiveSendErrors.get() >= 3)) || consecutiveSendErrors.get() >= 4
+                val didRebind = if (needsRebind) rebindSocketLockedOrSwap() else false
+                if (didRebind || ipJustRoamed) {
+                    if (target != null) {
                         sendControlTo(PacketType.HELLO, helloBytes, target, peerPort)
+                    }
+                    for (bcastAddr in discoverBroadcastTargets()) {
+                        sendControlTo(PacketType.HELLO, helloBytes, bcastAddr, bindPort)
                     }
                 }
 

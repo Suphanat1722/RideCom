@@ -168,6 +168,8 @@ class PeerDiscovery(context: Context) {
         fun getLocalWifiIp(): String? {
             return try {
                 val ifaces = NetworkInterface.getNetworkInterfaces() ?: return null
+                var apIp: String? = null
+                var wlanIp: String? = null
                 var fallback: String? = null
                 for (iface in ifaces) {
                     if (!iface.isUp || iface.isLoopback) continue
@@ -175,14 +177,17 @@ class PeerDiscovery(context: Context) {
                     for (addr in iface.inetAddresses) {
                         if (addr is Inet4Address && !addr.isLoopbackAddress) {
                             val ip = addr.hostAddress ?: continue
-                            if (name.startsWith("wlan") || name.startsWith("ap") || name.startsWith("swlan")) {
-                                return ip
+                            if (name.startsWith("ap") || name.startsWith("swlan")) {
+                                if (apIp == null) apIp = ip
+                            } else if (name.startsWith("wlan")) {
+                                if (wlanIp == null) wlanIp = ip
+                            } else if (fallback == null) {
+                                fallback = ip
                             }
-                            if (fallback == null) fallback = ip
                         }
                     }
                 }
-                fallback
+                apIp ?: wlanIp ?: fallback
             } catch (_: Throwable) {
                 null
             }

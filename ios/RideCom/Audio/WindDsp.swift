@@ -94,7 +94,6 @@ final class WindDsp {
     private var mode: WindMode = .cruise
     private var hpf1 = BiquadFilter()
     private var hpf2 = BiquadFilter()
-    private var deMud = BiquadFilter()
     private var lpf = BiquadFilter()
     private var presence = BiquadFilter()
 
@@ -256,7 +255,6 @@ final class WindDsp {
             var x = hpf1.process(raw)
             if mode != .off {
                 x = hpf2.process(x)
-                x = deMud.process(x)
                 x = presence.process(x)
             }
             x = lpf.process(x)
@@ -290,7 +288,7 @@ final class WindDsp {
         }
 
         let closedVowelChunk = (currentInputBandDb >= -28.0 &&
-                                lastSubToFiltRatio < 3.6 &&
+                                lastSubToFiltRatio < 28.0 &&
                                 currentMacroSnrDb >= 9.5 &&
                                 currentPitchCorr >= 0.48 &&
                                 maxSmoothPeaks >= 2 &&
@@ -313,7 +311,7 @@ final class WindDsp {
         var speechConf = smoothedSpeechConf
         let isSpeech = (speechConf >= 0.44) || (speechHoldHops > 0)
 
-        let targetGain: Float = isSpeech ? 1.0 : 0.20
+        let targetGain: Float = isSpeech ? 1.0 : 0.34
         let gainAlpha: Float = (targetGain > smoothedOutGain) ? 0.12 : 0.006
 
         for i in 0..<n {
@@ -380,7 +378,6 @@ final class WindDsp {
     private func resetUnlocked() {
         hpf1.reset()
         hpf2.reset()
-        deMud.reset()
         lpf.reset()
         presence.reset()
         for i in 0..<inRing.count { inRing[i] = 0 }
@@ -427,17 +424,15 @@ final class WindDsp {
             hpf1.setHighPass(fs: Self.sampleRate, fc: 110.0, q: 0.70710678)
             lpf.setLowPass(fs: Self.sampleRate, fc: 5800.0, q: 0.70710678)
         } else if mode == .cruise {
-            hpf1.setHighPass(fs: Self.sampleRate, fc: 220.0, q: q1)
-            hpf2.setHighPass(fs: Self.sampleRate, fc: 220.0, q: q2)
-            deMud.setPeakingEq(fs: Self.sampleRate, fc: 320.0, q: 1.1, gainDb: -3.0)
-            presence.setPeakingEq(fs: Self.sampleRate, fc: 2250.0, q: 1.0, gainDb: 2.8)
-            lpf.setLowPass(fs: Self.sampleRate, fc: 4800.0, q: 0.70710678)
+            hpf1.setHighPass(fs: Self.sampleRate, fc: 205.0, q: q1)
+            hpf2.setHighPass(fs: Self.sampleRate, fc: 205.0, q: q2)
+            presence.setPeakingEq(fs: Self.sampleRate, fc: 3400.0, q: 0.85, gainDb: -1.2)
+            lpf.setLowPass(fs: Self.sampleRate, fc: 5000.0, q: 0.70710678)
         } else {
-            hpf1.setHighPass(fs: Self.sampleRate, fc: 255.0, q: q1)
-            hpf2.setHighPass(fs: Self.sampleRate, fc: 255.0, q: q2)
-            deMud.setPeakingEq(fs: Self.sampleRate, fc: 330.0, q: 1.1, gainDb: -3.5)
-            presence.setPeakingEq(fs: Self.sampleRate, fc: 2200.0, q: 1.0, gainDb: 2.4)
-            lpf.setLowPass(fs: Self.sampleRate, fc: 4300.0, q: 0.70710678)
+            hpf1.setHighPass(fs: Self.sampleRate, fc: 245.0, q: q1)
+            hpf2.setHighPass(fs: Self.sampleRate, fc: 245.0, q: q2)
+            presence.setPeakingEq(fs: Self.sampleRate, fc: 3300.0, q: 0.85, gainDb: -2.2)
+            lpf.setLowPass(fs: Self.sampleRate, fc: 4500.0, q: 0.70710678)
         }
     }
 
@@ -506,7 +501,7 @@ final class WindDsp {
         if smoothPeaks > maxSmoothPeaks { maxSmoothPeaks = smoothPeaks }
 
         let closedVowelVoice = (currentInputBandDb >= -28.0 &&
-                                lastSubToFiltRatio < 3.6 &&
+                                lastSubToFiltRatio < 28.0 &&
                                 currentMacroSnrDb >= 9.5 &&
                                 currentPitchCorr >= 0.48 &&
                                 smoothPeaks >= 2 &&
@@ -517,15 +512,15 @@ final class WindDsp {
                               hiSnr >= reqHiSnr && hiToLow >= 0.13) ||
                              closedVowelVoice))
         if rawHopSpeech {
-            speechHoldHops = 24
+            speechHoldHops = 30
         } else if speechHoldHops > 0 {
             speechHoldHops -= 1
         }
         let inSpeechState = speechHoldHops > 0
 
-        let spMin: Float = (mode == .off) ? 0.35 : ((mode == .highway) ? 0.12 : 0.16)
+        let spMin: Float = (mode == .off) ? 0.35 : ((mode == .highway) ? 0.16 : 0.22)
         let nsMin: Float = (mode == .off) ? 0.20 : ((mode == .highway) ? 0.025 : 0.04)
-        let spOver: Float = (mode == .off) ? 1.00 : ((mode == .highway) ? 1.55 : 1.28)
+        let spOver: Float = (mode == .off) ? 1.00 : ((mode == .highway) ? 1.38 : 1.12)
         let nsOver: Float = (mode == .off) ? 1.25 : ((mode == .highway) ? 2.75 : 2.25)
 
         for k in 0..<Self.halfBins {
@@ -550,7 +545,7 @@ final class WindDsp {
             var binOverSub: Float = inSpeechState ? spOver : nsOver
 
             if !inSpeechState && k <= 8 { binOverSub *= 1.5 }
-            if inSpeechState && k >= 4 && k <= 50 && freqSnr > 2.2 { binOverSub *= 0.48 }
+            if inSpeechState && k >= 4 && k <= 50 && freqSnr > 2.2 { binOverSub *= 0.42 }
 
             let cleanEst = max(0.0, freqPsd - binOverSub * noisePsd[k])
             var gain: Float = (freqPsd > 1e-10) ? sqrt(cleanEst / freqPsd) : actMin
