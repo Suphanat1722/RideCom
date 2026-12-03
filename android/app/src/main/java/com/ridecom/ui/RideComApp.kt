@@ -300,7 +300,7 @@ private fun LobbyScreen(
                             shape = RoundedCornerShape(6.dp)
                         ) {
                             Text(
-                                text = "HUD v1.3.1",
+                                text = "HUD v1.3.2",
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.ExtraBold,
                                 color = NeonCyan,
@@ -1364,7 +1364,7 @@ private fun SettingsScreen(
 
         Spacer(Modifier.height(8.dp))
         Text(
-            "RideCom HUD v1.3.1 • Dual-Stream 48kHz Music + Wind-Killer DSP",
+            "RideCom HUD v1.3.2 • Dual-Stream 48kHz Music + Wind-Killer DSP",
             color = TextMuted,
             fontSize = 11.sp,
             modifier = Modifier.align(Alignment.CenterHorizontally)

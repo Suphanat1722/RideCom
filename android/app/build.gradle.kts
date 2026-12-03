@@ -12,8 +12,8 @@ android {
         applicationId = "com.ridecom"
         minSdk = 26
         targetSdk = 35
-        versionCode = 24
-        versionName = "1.3.1"
+        versionCode = 25
+        versionName = "1.3.2"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

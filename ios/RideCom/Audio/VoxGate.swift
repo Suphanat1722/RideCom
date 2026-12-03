@@ -7,7 +7,7 @@ import Foundation
 ///    confidence over 3 consecutive frames (paired with 60ms Pre-Roll buffer in IntercomController).
 final class VoxGate {
     var thresholdDb: Float = -46.0
-    var hangoverMs: Double = 280.0
+    var hangoverMs: Double = 340.0
     private(set) var lastLevelDb: Float = -90.0
     private(set) var lastNoiseFloorDb: Float = -50.0
     private var lastOpenTimeMs: Double = 0.0
@@ -70,18 +70,21 @@ final class VoxGate {
             noiseFloorDb: noiseFloorDb,
             remoteSpeaking: remoteSpeaking
         )
+        let quietAmbient = noiseFloorDb <= -45.0
         let hasVoiceStructure: Bool
         switch windMode {
         case .off:
             hasVoiceStructure = true
         case .cruise, .highway:
-            hasVoiceStructure = speechConfidence >= 0.45
+            hasVoiceStructure = speechConfidence >= (quietAmbient ? 0.22 : 0.38)
         }
-        let requiredOnsetFrames = (windMode == .off) ? 2 : 3
+        let requiredOnsetFrames = (windMode == .off || quietAmbient) ? 2 : 3
 
         if currentlyOpen {
-            let sustain = filteredDb >= (activeThreshold - 2.5) &&
-                (windMode == .off || speechConfidence >= 0.26)
+            let sustainMargin: Float = quietAmbient ? 3.0 : 2.5
+            let minSustainConf: Float = quietAmbient ? 0.14 : 0.22
+            let sustain = filteredDb >= (activeThreshold - sustainMargin) &&
+                (windMode == .off || speechConfidence >= minSustainConf)
             if sustain {
                 lastOpenTimeMs = nowMs
                 return true

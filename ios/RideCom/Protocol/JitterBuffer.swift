@@ -110,7 +110,7 @@ final class JitterBuffer {
                 return
             }
             let diffFromRead = seqDiff(normSeq, nextReadSeq)
-            let resyncLimit = isMusicStream ? 52 : 25
+            let resyncLimit = isMusicStream ? 52 : 28
             if diffFromRead < -resyncLimit || diffFromRead > resyncLimit {
                 slots = Array(repeating: nil, count: capacity)
                 nextReadSeq = normSeq
@@ -123,7 +123,20 @@ final class JitterBuffer {
                 // Late packet already played past nextReadSeq
                 return
             } else if pendingLost > 0 {
-                commitPendingLossUnlocked()
+                if diffFromRead == 0 {
+                    let tailGap = pendingLost
+                    pendingLost = 0
+                    consecutiveMissing = 0
+                    stableReads = 0
+                    if preset.isAdaptive && !isMusicStream && currentTargetFrames < 10 {
+                        currentTargetFrames = min(currentTargetFrames + min(tailGap, 2), 10)
+                    }
+                } else {
+                    let advance = min(diffFromRead, pendingLost)
+                    nextReadSeq = (nextReadSeq + advance) & 0xFFFF
+                    commitPendingLossUnlocked(advance)
+                    consecutiveMissing = 0
+                }
             }
             if seqDiff(normSeq, highestSeenSeq) > 0 {
                 highestSeenSeq = normSeq
@@ -156,7 +169,7 @@ final class JitterBuffer {
             }
         }
 
-        let maxAllowedDepth = isMusicStream ? 28 : min(currentTargetFrames + 8, 20)
+        let maxAllowedDepth = isMusicStream ? 28 : min(max(currentTargetFrames + 16, 24), 28)
         if bufferedDepth > maxAllowedDepth {
             slots[nextReadSeq % capacity] = nil
             nextReadSeq = (nextReadSeq + 1) & 0xFFFF
@@ -167,13 +180,13 @@ final class JitterBuffer {
             slots[idx] = nil
             nextReadSeq = (nextReadSeq + 1) & 0xFFFF
             if pendingLost > 0 {
-                commitPendingLossUnlocked()
+                pendingLost = 0
             }
             consecutiveMissing = 0
             totalExpected += 1
             if preset.isAdaptive && !isMusicStream {
                 stableReads += 1
-                if stableReads >= 250 && currentTargetFrames > 3 {
+                if stableReads >= 750 && currentTargetFrames > 3 {
                     currentTargetFrames -= 1
                     stableReads = 0
                 }
@@ -188,13 +201,12 @@ final class JitterBuffer {
         let newerPacketsQueued = seqDiff(highestSeenSeq, nextReadSeq) > 0
         consecutiveMissing += 1
         if !newerPacketsQueued {
-            let rearmMissingLimit = isMusicStream ? 25 : 11
+            let rearmMissingLimit = isMusicStream ? 25 : 18
             if consecutiveMissing >= rearmMissingLimit {
                 rearmUnlocked()
                 return .buffering
             }
             pendingLost += 1
-            nextReadSeq = (nextReadSeq + 1) & 0xFFFF
             return .missing
         }
 
@@ -218,14 +230,18 @@ final class JitterBuffer {
         return .missing
     }
 
-    private func commitPendingLossUnlocked() {
-        let lostBurst = pendingLost
-        totalExpected += Int64(lostBurst)
-        totalLost += Int64(lostBurst)
+    private func commitPendingLossUnlocked(_ lostBurst: Int? = nil) {
+        let count = lostBurst ?? pendingLost
+        guard count > 0 else {
+            pendingLost = 0
+            return
+        }
+        totalExpected += Int64(count)
+        totalLost += Int64(count)
         pendingLost = 0
         stableReads = 0
         if preset.isAdaptive && !isMusicStream && currentTargetFrames < 10 {
-            let step = lostBurst >= 3 ? 2 : 1
+            let step = count >= 3 ? 2 : 1
             currentTargetFrames = min(currentTargetFrames + step, 10)
         }
     }

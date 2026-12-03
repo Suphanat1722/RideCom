@@ -17,7 +17,8 @@ final class AudioEngine {
 
     private var sourceNode: AVAudioSourceNode?
     private var converter: AVAudioConverter?
-    private var converterOutBuffer: AVAudioPCMBuffer?
+    private var captureGraphActive = false
+    private var activeVpEnabled = false
     private let captureLock = NSLock()
     private var captureAccum: [Float] = [Float](repeating: 0, count: 8192)
     private var captureAccumCount: Int = 0
@@ -49,7 +50,6 @@ final class AudioEngine {
         let frameCap = AVAudioFrameCount(RideComProtocol.frameSamples)
         self.captureFrameBuffer = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frameCap)!
         self.captureFrameBuffer.frameLength = frameCap
-        self.converterOutBuffer = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 4096)
     }
 
     func start(
@@ -109,6 +109,8 @@ final class AudioEngine {
         }
         captureLock.lock()
         converter = nil
+        captureGraphActive = false
+        activeVpEnabled = false
         captureAccumCount = 0
         captureLock.unlock()
         activeInputSampleRate = 0
@@ -177,7 +179,9 @@ final class AudioEngine {
         let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
         let isSpeaker = outputs.contains(where: { $0.portType == .builtInSpeaker })
         // Only enable Apple VoiceProcessingIO when WindDsp is OFF or when on Built-In Speaker (for AEC)
-        try? inputNode.setVoiceProcessingEnabled(enableHardwareVp || isSpeaker)
+        let targetVp = enableHardwareVp || isSpeaker
+        try? inputNode.setVoiceProcessingEnabled(targetVp)
+        let vpActual = inputNode.isVoiceProcessingEnabled
 
         if let existing = sourceNode {
             engine.detach(existing)
@@ -211,6 +215,8 @@ final class AudioEngine {
 
         captureLock.lock()
         converter = AVAudioConverter(from: hwFormat, to: canonicalFormat)
+        captureGraphActive = true
+        activeVpEnabled = vpActual
         captureAccumCount = 0
         captureLock.unlock()
 
@@ -266,60 +272,73 @@ final class AudioEngine {
         guard inputBuffer.format.sampleRate > 0, inputBuffer.frameLength > 0 else { return }
 
         captureLock.lock()
-        if converter == nil ||
-            converter?.inputFormat.sampleRate != inputBuffer.format.sampleRate ||
-            converter?.inputFormat.channelCount != inputBuffer.format.channelCount {
-            converter = AVAudioConverter(from: inputBuffer.format, to: canonicalFormat)
-        }
-        guard let activeConverter = converter else {
+        guard captureGraphActive else {
             captureLock.unlock()
             return
         }
+        let preGain: Float = activeVpEnabled ? 1.0 : 1.65
+        let srcData: UnsafePointer<Float>
+        let count: Int
 
-        let ratio = canonicalFormat.sampleRate / inputBuffer.format.sampleRate
-        let expectedFrames = AVAudioFrameCount(ceil(Double(inputBuffer.frameLength) * ratio)) + 32
-        if converterOutBuffer == nil || converterOutBuffer!.frameCapacity < expectedFrames {
-            converterOutBuffer = AVAudioPCMBuffer(pcmFormat: canonicalFormat, frameCapacity: max(expectedFrames, 4096))
-        }
-        guard let outBuffer = converterOutBuffer else {
-            captureLock.unlock()
-            return
-        }
-        outBuffer.frameLength = 0
-
-        var error: NSError?
-        var consumed = false
-        activeConverter.convert(to: outBuffer, error: &error) { _, outStatus in
-            if consumed {
-                outStatus.pointee = .noDataNow
-                return nil
+        if abs(inputBuffer.format.sampleRate - canonicalFormat.sampleRate) < 1.0 &&
+            inputBuffer.format.channelCount == canonicalFormat.channelCount,
+           let directPtr = inputBuffer.floatChannelData?[0] {
+            srcData = UnsafePointer(directPtr)
+            count = Int(inputBuffer.frameLength)
+        } else {
+            if converter == nil ||
+                converter?.inputFormat.sampleRate != inputBuffer.format.sampleRate ||
+                converter?.inputFormat.channelCount != inputBuffer.format.channelCount {
+                converter = AVAudioConverter(from: inputBuffer.format, to: canonicalFormat)
             }
-            consumed = true
-            outStatus.pointee = .haveData
-            return inputBuffer
-        }
+            guard let activeConverter = converter else {
+                captureLock.unlock()
+                return
+            }
 
-        guard error == nil, let channelData = outBuffer.floatChannelData?[0] else {
-            captureLock.unlock()
-            return
-        }
-        let count = Int(outBuffer.frameLength)
-        guard count > 0 else {
-            captureLock.unlock()
-            return
+            let ratio = canonicalFormat.sampleRate / inputBuffer.format.sampleRate
+            let expectedFrames = AVAudioFrameCount(ceil(Double(inputBuffer.frameLength) * ratio)) + 16
+            guard let outBuffer = AVAudioPCMBuffer(pcmFormat: canonicalFormat, frameCapacity: expectedFrames) else {
+                captureLock.unlock()
+                return
+            }
+
+            var error: NSError?
+            var consumed = false
+            activeConverter.convert(to: outBuffer, error: &error) { _, outStatus in
+                if consumed {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                consumed = true
+                outStatus.pointee = .haveData
+                return inputBuffer
+            }
+
+            guard error == nil, let channelData = outBuffer.floatChannelData?[0] else {
+                captureLock.unlock()
+                return
+            }
+            let outCount = Int(outBuffer.frameLength)
+            guard outCount > 0 else {
+                captureLock.unlock()
+                return
+            }
+            srcData = UnsafePointer(channelData)
+            count = outCount
         }
 
         if captureAccumCount + count > captureAccum.count {
             captureAccum.append(contentsOf: repeatElement(0, count: (captureAccumCount + count) - captureAccum.count))
         }
         for i in 0..<count {
-            captureAccum[captureAccumCount + i] = channelData[i]
+            captureAccum[captureAccumCount + i] = max(-1.0, min(1.0, srcData[i] * preGain))
         }
         captureAccumCount += count
 
         let frameLen = RideComProtocol.frameSamples
         while captureAccumCount >= frameLen {
-            guard converter != nil else { break }
+            guard captureGraphActive else { break }
             captureFrameBuffer.frameLength = AVAudioFrameCount(frameLen)
             if let dst = captureFrameBuffer.floatChannelData?[0] {
                 captureAccum.withUnsafeBufferPointer { src in

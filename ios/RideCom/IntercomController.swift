@@ -98,6 +98,7 @@ final class IntercomController: ObservableObject {
     private let stateLock = NSLock()
     private var txMuted = false
     private var pendingVoiceFrames = 0
+    private var txSyntheticMs: Double = 0
     private var txPttMode = false
     private var txPttPressed = false
     private var txWindMode: WindMode = .cruise
@@ -224,6 +225,7 @@ final class IntercomController: ObservableObject {
             wasTransmittingVoice = false
             wasTransmittingMusic = false
             pendingVoiceFrames = 0
+            txSyntheticMs = 0
             consecutiveVoicePlc = 0
             consecutiveMusicPlc = 0
             wasPeerConnected = false
@@ -329,6 +331,7 @@ final class IntercomController: ObservableObject {
         wasTransmittingVoice = false
         wasTransmittingMusic = false
         pendingVoiceFrames = 0
+        txSyntheticMs = 0
         consecutiveVoicePlc = 0
         consecutiveMusicPlc = 0
         stateLock.unlock()
@@ -427,15 +430,21 @@ final class IntercomController: ObservableObject {
         }
 
         var working = samples
-        let nowMs = ProcessInfo.processInfo.systemUptime * 1000.0
+        let wallNowMs = ProcessInfo.processInfo.systemUptime * 1000.0
         stateLock.lock()
         let isMuted = txMuted
         let isPttMode = txPttMode
         let isPttHeld = txPttPressed
         let activeWindMode = txWindMode
-        let peerSpeaking = (nowMs - lastRemoteVoiceMs) < 550.0
+        let peerSpeaking = (wallNowMs - lastRemoteVoiceMs) < 550.0
         let prevTxVoice = wasTransmittingVoice
-        let remMusicActive = (nowMs - lastRemoteMusicMs) < 600.0
+        let remMusicActive = (wallNowMs - lastRemoteMusicMs) < 600.0
+        if txSyntheticMs <= 0 || abs(wallNowMs - txSyntheticMs) > 600.0 {
+            txSyntheticMs = wallNowMs
+        } else {
+            txSyntheticMs += Double(RideComProtocol.frameMs)
+        }
+        let frameNowMs = txSyntheticMs
         stateLock.unlock()
 
         // 1. Run Motorcycle Wind & Traffic Noise Suppressor DSP
@@ -451,7 +460,7 @@ final class IntercomController: ObservableObject {
             windMode: activeWindMode,
             speechConfidence: speechConf,
             remoteSpeaking: peerSpeaking,
-            nowMs: nowMs
+            nowMs: frameNowMs
         )
 
         let shouldTxVoice: Bool
