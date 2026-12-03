@@ -37,6 +37,7 @@ final class UdpIntercomManager {
     private var keepAliveOnlineTicks: Int = 0
     private var ipPollTicks: Int = 0
     private var lastMediaTxMs: Double = 0
+    private var lastRxWakeTxMs: Double = 0
 
     private let rxQueue = DispatchQueue(label: "com.ridecom.udp.rx", qos: .userInteractive)
     private let keepAliveQueue = DispatchQueue(label: "com.ridecom.udp.keepalive", qos: .utility)
@@ -79,6 +80,7 @@ final class UdpIntercomManager {
         self.keepAliveOnlineTicks = 0
         self.ipPollTicks = 0
         self.lastMediaTxMs = 0
+        self.lastRxWakeTxMs = 0
         self.lastObservedLocalIp = PeerDiscovery.getLocalWifiIp()
         let trimmedTarget = targetHost?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let host = trimmedTarget, !host.isEmpty {
@@ -405,11 +407,29 @@ final class UdpIntercomManager {
 
             switch packet.type {
             case .audio:
+                lock.lock()
+                let wakeAudio = (nowMs - lastMediaTxMs) >= 150.0 && (nowMs - lastRxWakeTxMs) >= 160.0
+                if wakeAudio { lastRxWakeTxMs = nowMs }
+                lock.unlock()
+                if wakeAudio {
+                    keepAliveQueue.async { [weak self] in
+                        self?.sendControl(type: .pong, payload: Data())
+                    }
+                }
                 onAudioPacket(packet)
                 if !wasAlive {
                     onPeerUpdate(true, currentName, srcIp, currentRtt)
                 }
             case .music:
+                lock.lock()
+                let wakeMusic = (nowMs - lastMediaTxMs) >= 150.0 && (nowMs - lastRxWakeTxMs) >= 160.0
+                if wakeMusic { lastRxWakeTxMs = nowMs }
+                lock.unlock()
+                if wakeMusic {
+                    keepAliveQueue.async { [weak self] in
+                        self?.sendControl(type: .pong, payload: Data())
+                    }
+                }
                 onMusicPacket(packet)
                 if !wasAlive {
                     onPeerUpdate(true, currentName, srcIp, currentRtt)

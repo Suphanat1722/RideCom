@@ -138,6 +138,11 @@ class UdpIntercomClient(
     private val consecutiveSendErrors = AtomicInteger(0)
     @Volatile
     private var lastMediaTxMs: Long = 0L
+    @Volatile
+    private var lastRemoteMediaRxMs: Long = 0L
+    @Volatile
+    private var lastRxWakeTxMs: Long = 0L
+    private val keepAliveMonitor = Object()
 
     private val recentVoiceFrames = ArrayDeque<ByteArray>(3)
     private val voiceTxLock = Any()
@@ -230,6 +235,8 @@ class UdpIntercomClient(
         pendingSocketRebind.set(false)
         roamedAtMs = 0L
         lastMediaTxMs = 0L
+        lastRemoteMediaRxMs = 0L
+        lastRxWakeTxMs = 0L
         lastObservedLocalIp = PeerDiscovery.getLocalWifiIp()
         synchronized(musicTxLock) {
             pendingCoalescedMusic = null
@@ -282,6 +289,11 @@ class UdpIntercomClient(
 
                     when (packet.type) {
                         PacketType.AUDIO -> {
+                            val prevRemoteMedia = lastRemoteMediaRxMs
+                            lastRemoteMediaRxMs = now
+                            if ((now - prevRemoteMedia) >= 180L && (now - lastMediaTxMs) >= 150L) {
+                                synchronized(keepAliveMonitor) { keepAliveMonitor.notifyAll() }
+                            }
                             onAudioPacket(packet)
                             if (!wasAlive) {
                                 val resolved = peerName.ifBlank { srcIp.ifBlank { "Peer" } }
@@ -289,6 +301,11 @@ class UdpIntercomClient(
                             }
                         }
                         PacketType.MUSIC -> {
+                            val prevRemoteMedia = lastRemoteMediaRxMs
+                            lastRemoteMediaRxMs = now
+                            if ((now - prevRemoteMedia) >= 180L && (now - lastMediaTxMs) >= 150L) {
+                                synchronized(keepAliveMonitor) { keepAliveMonitor.notifyAll() }
+                            }
                             onMusicPacket(packet)
                             if (!wasAlive) {
                                 val resolved = peerName.ifBlank { srcIp.ifBlank { "Peer" } }
@@ -337,8 +354,9 @@ class UdpIntercomClient(
                 } catch (_: Throwable) {}
             }
             val helloBytes = localName.toByteArray(Charsets.UTF_8)
+            val emptyBytes = ByteArray(0)
             var scanTicks = 0
-            var aliveTick = 0
+            var lastPingTxMs = 0L
             var ipPollTick = 0
             while (running.get()) {
                 val now = SystemClock.elapsedRealtime()
@@ -384,7 +402,7 @@ class UdpIntercomClient(
                 }
 
                 if (!alive) {
-                    aliveTick = 0
+                    lastPingTxMs = 0L
                     if (scanTicks % 2 == 0) {
                         if (target != null) {
                             sendControlTo(PacketType.HELLO, helloBytes, target, peerPort)
@@ -399,18 +417,35 @@ class UdpIntercomClient(
                     scanTicks++
                 } else if (target != null) {
                     scanTicks = 0
+                    // Prevent Android 10+ screen-off 802.11 Power-Save DTIM sleep while partner is speaking:
+                    // transmit a 12-byte PM=0 PONG pulse every ~160ms ONLY while incoming media is active.
+                    val remoteMediaActive = lastRemoteMediaRxMs > 0L && (now - lastRemoteMediaRxMs) < 900L
+                    if (remoteMediaActive && (now - lastMediaTxMs) >= 150L && (now - lastRxWakeTxMs) >= 150L) {
+                        lastRxWakeTxMs = now
+                        sendControl(PacketType.PONG, emptyBytes)
+                    }
+
                     // Low-overhead 2.0s idle Ping keeps NAT/ARP alive while minimizing 2.4GHz Wi-Fi/BT SCO airtime
                     val isIdleSilence = (now - lastMediaTxMs) >= 1800L
-                    if ((isIdleSilence && aliveTick % 4 == 0) || (aliveTick % 12 == 0)) {
+                    val pingIntervalMs = if (isIdleSilence) 2000L else 6000L
+                    if (lastPingTxMs == 0L || (now - lastPingTxMs) >= pingIntervalMs) {
+                        lastPingTxMs = now
                         val pingPayload = ByteBuffer.allocate(8)
                             .order(ByteOrder.BIG_ENDIAN)
                             .putLong(now)
                             .array()
                         sendControl(PacketType.PING, pingPayload)
                     }
-                    aliveTick++
                 }
-                try { Thread.sleep(500L) } catch (_: InterruptedException) { break }
+                val afterMs = SystemClock.elapsedRealtime()
+                val sleepMs = if (alive && lastRemoteMediaRxMs > 0L && (afterMs - lastRemoteMediaRxMs) < 900L) 160L else 500L
+                try {
+                    synchronized(keepAliveMonitor) {
+                        if (running.get()) keepAliveMonitor.wait(sleepMs)
+                    }
+                } catch (_: InterruptedException) {
+                    break
+                }
             }
         }, "RideCom-KeepAlive").apply { start() }
     }
@@ -591,6 +626,7 @@ class UdpIntercomClient(
             recentMusicFrames.clear()
         }
         sessionFilter.reset()
+        synchronized(keepAliveMonitor) { keepAliveMonitor.notifyAll() }
         keepAliveThread?.interrupt()
 
         val closeJob = Thread({

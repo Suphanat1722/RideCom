@@ -845,11 +845,16 @@ class IntercomService : Service() {
                 acquire()
             }
 
-        // Keep Android wlan0 receiver awake in Active Mode (prevent 802.11 Power-Save DTIM buffering
-        // while silently listening to incoming voice packets from iPhone Personal Hotspot).
+        // Keep Android wlan0 receiver awake when screen is on (WIFI_MODE_FULL_LOW_LATENCY on API 29+;
+        // paired with UdpIntercomClient's 160ms RX-active PONG pulse for screen-off 802.11 PSM wake).
         try {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "RideCom::HotspotKeepAliveWifiLock")
+            val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(lockMode, "RideCom::HotspotKeepAliveWifiLock")
                 .apply {
                     setReferenceCounted(false)
                     acquire()
