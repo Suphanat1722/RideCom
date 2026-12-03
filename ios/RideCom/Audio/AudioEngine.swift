@@ -279,6 +279,8 @@ final class AudioEngine {
         let preGain: Float = activeVpEnabled ? 1.0 : 1.65
         let srcData: UnsafePointer<Float>
         let count: Int
+        // Keeps the converted buffer alive while srcData points into it (ARC may otherwise free it early).
+        var convertedBuffer: AVAudioPCMBuffer?
 
         if abs(inputBuffer.format.sampleRate - canonicalFormat.sampleRate) < 1.0 &&
             inputBuffer.format.channelCount == canonicalFormat.channelCount,
@@ -326,13 +328,16 @@ final class AudioEngine {
             }
             srcData = UnsafePointer(channelData)
             count = outCount
+            convertedBuffer = outBuffer
         }
 
         if captureAccumCount + count > captureAccum.count {
             captureAccum.append(contentsOf: repeatElement(0, count: (captureAccumCount + count) - captureAccum.count))
         }
-        for i in 0..<count {
-            captureAccum[captureAccumCount + i] = max(-1.0, min(1.0, srcData[i] * preGain))
+        withExtendedLifetime(convertedBuffer) {
+            for i in 0..<count {
+                captureAccum[captureAccumCount + i] = max(-1.0, min(1.0, srcData[i] * preGain))
+            }
         }
         captureAccumCount += count
 
