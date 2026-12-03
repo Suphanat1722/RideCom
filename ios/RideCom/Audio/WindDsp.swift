@@ -220,7 +220,7 @@ final class WindDsp {
         guard e0 >= 1e-8 else { return 0.0 }
 
         var bestCorr: Float = 0.0
-        let maxLag = min(96, decLen - 16)
+        let maxLag = min(72, decLen - 16)
         if maxLag >= 22 {
             for lag in 22...maxLag {
                 var sum: Double = 0.0
@@ -287,9 +287,6 @@ final class WindDsp {
             }
         }
 
-        let quietAmbient = (floorInitialized && lastNoiseFloorDb <= -44.0 && lastSubToFiltRatio < 8.0)
-        let quietChunkVoice = (quietAmbient && currentMacroSnrDb >= 5.5 &&
-                               (currentPitchCorr >= 0.35 || maxHopSnr >= 2.3))
         let closedVowelChunk = (currentInputBandDb >= -28.0 &&
                                 lastSubToFiltRatio < 28.0 &&
                                 currentMacroSnrDb >= 9.5 &&
@@ -300,12 +297,12 @@ final class WindDsp {
         let peakScore = min(max((Float(maxSmoothPeaks) - 1.0) / 2.5, 0.0), 1.0)
         let snrScore = min(max((maxHopSnr - 2.0) / 3.5, 0.0), 1.0)
         var tiltScore = min(max((maxHiToLow - 0.14) / 0.32, 0.0), 1.0)
-        if closedVowelChunk || quietChunkVoice {
+        if closedVowelChunk {
             tiltScore = max(tiltScore, 0.78)
         }
         var rawConf = pitchScore * tiltScore * (0.50 * peakScore + 0.50 * snrScore)
         if (currentPitchCorr >= 0.55 && maxSmoothPeaks >= 2 && maxHopSnr >= 3.0 && maxHiToLow >= 0.22) ||
-            closedVowelChunk || quietChunkVoice {
+            closedVowelChunk {
             rawConf = max(rawConf, 0.78)
         }
         rawConf = min(max(rawConf, 0.0), 1.0)
@@ -314,8 +311,7 @@ final class WindDsp {
         var speechConf = smoothedSpeechConf
         let isSpeech = (speechConf >= 0.44) || (speechHoldHops > 0)
 
-        let nonSpeechFloor: Float = (mode == .off || quietAmbient) ? 0.68 : 0.34
-        let targetGain: Float = isSpeech ? 1.0 : nonSpeechFloor
+        let targetGain: Float = isSpeech ? 1.0 : 0.34
         let gainAlpha: Float = (targetGain > smoothedOutGain) ? 0.12 : 0.006
 
         for i in 0..<n {
@@ -486,7 +482,7 @@ final class WindDsp {
             hiNoisePow += noisePsd[k]
             if k <= 43 && smoothPsd[k] > smoothPsd[k - 1] && smoothPsd[k] > smoothPsd[k + 1] {
                 let valley = 0.5 * (min(smoothPsd[k - 2], smoothPsd[k - 1]) + min(smoothPsd[k + 1], smoothPsd[k + 2]))
-                if smoothPsd[k] > 1.65 * valley && smoothPsd[k] > 2.1 * noisePsd[k] {
+                if smoothPsd[k] > 2.1 * valley && smoothPsd[k] > 2.3 * noisePsd[k] {
                     smoothPeaks += 1
                 }
             }
@@ -504,9 +500,6 @@ final class WindDsp {
         if hiToLow > maxHiToLow { maxHiToLow = hiToLow }
         if smoothPeaks > maxSmoothPeaks { maxSmoothPeaks = smoothPeaks }
 
-        let quietAmbient = (floorInitialized && lastNoiseFloorDb <= -44.0 && lastSubToFiltRatio < 8.0)
-        let quietHopVoice = (quietAmbient && currentMacroSnrDb >= 5.5 &&
-                             (currentPitchCorr >= 0.35 || hiSnr >= 2.3))
         let closedVowelVoice = (currentInputBandDb >= -28.0 &&
                                 lastSubToFiltRatio < 28.0 &&
                                 currentMacroSnrDb >= 9.5 &&
@@ -517,7 +510,7 @@ final class WindDsp {
         let rawHopSpeech = (currentSignalPresent && initHops >= 4 &&
                             ((currentPitchCorr >= 0.42 && smoothPeaks >= 2 &&
                               hiSnr >= reqHiSnr && hiToLow >= 0.13) ||
-                             closedVowelVoice || quietHopVoice))
+                             closedVowelVoice))
         if rawHopSpeech {
             speechHoldHops = 30
         } else if speechHoldHops > 0 {
@@ -525,14 +518,10 @@ final class WindDsp {
         }
         let inSpeechState = speechHoldHops > 0
 
-        var spMin: Float = (mode == .off) ? 0.35 : ((mode == .highway) ? 0.16 : 0.22)
+        let spMin: Float = (mode == .off) ? 0.35 : ((mode == .highway) ? 0.16 : 0.22)
         let nsMin: Float = (mode == .off) ? 0.20 : ((mode == .highway) ? 0.025 : 0.04)
-        var spOver: Float = (mode == .off) ? 1.00 : ((mode == .highway) ? 1.38 : 1.12)
+        let spOver: Float = (mode == .off) ? 1.00 : ((mode == .highway) ? 1.38 : 1.12)
         let nsOver: Float = (mode == .off) ? 1.25 : ((mode == .highway) ? 2.75 : 2.25)
-        if mode != .off && quietAmbient {
-            spMin = Swift.max(spMin, 0.35)
-            spOver = Swift.min(spOver, 1.00)
-        }
 
         for k in 0..<Self.halfBins {
             let psd = psdArr[k]

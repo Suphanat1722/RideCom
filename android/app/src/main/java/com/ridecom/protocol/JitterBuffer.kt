@@ -4,7 +4,7 @@ enum class JitterPreset(val label: String, val targetFrames: Int, val adaptive: 
     ULTRA_LOW("Ultra-Low (20ms)", 1, false),
     BALANCED("Balanced (40ms)", 2, false),
     STABLE("Stable (80ms)", 4, false),
-    AUTO("Auto Ride (60–200ms)", 3, true)
+    AUTO("Auto Ride (40–100ms)", 3, true)
 }
 
 sealed class PopResult {
@@ -92,7 +92,7 @@ class JitterBuffer(
                 return
             }
             val diffFromRead = seqDiff(normSeq, nextReadSeq)
-            val resyncLimit = if (isMusicStream) 52 else 28
+            val resyncLimit = if (isMusicStream) 52 else 25
             if (diffFromRead < -resyncLimit || diffFromRead > resyncLimit) {
                 slots.fill(null)
                 nextReadSeq = normSeq
@@ -105,23 +105,8 @@ class JitterBuffer(
                 // Late packet already played/skipped past nextReadSeq
                 return
             } else if (pendingLost > 0) {
-                if (diffFromRead == 0) {
-                    // Delayed burst arrived right at the awaited sequence: 0 frames actually lost,
-                    // just grow adaptive burst cushion cleanly.
-                    val tailGap = pendingLost
-                    pendingLost = 0
-                    consecutiveMissing = 0
-                    stableReads = 0
-                    if (preset.adaptive && !isMusicStream && currentTargetFrames < 10) {
-                        currentTargetFrames = (currentTargetFrames + tailGap.coerceAtMost(2)).coerceAtMost(10)
-                    }
-                } else {
-                    // Genuine loss before the new burst while tail-stalled: advance up to diffFromRead
-                    val advance = minOf(diffFromRead, pendingLost)
-                    nextReadSeq = (nextReadSeq + advance) and 0xFFFF
-                    commitPendingLoss(advance)
-                    consecutiveMissing = 0
-                }
+                // A newer packet arrived while waiting on missing tail frames -> confirm genuine loss
+                commitPendingLoss()
             }
             if (seqDiff(normSeq, highestSeenSeq) > 0) {
                 highestSeenSeq = normSeq
@@ -152,8 +137,8 @@ class JitterBuffer(
             }
         }
 
-        // Gentle catch-up: allow full iOS 256ms tap burst headroom before trimming oldest queued frame
-        val maxAllowedDepth = if (isMusicStream) 28 else maxOf(currentTargetFrames + 16, 24).coerceAtMost(28)
+        // Gentle catch-up: skip only 1 frame at a time if buffer grows too deep
+        val maxAllowedDepth = if (isMusicStream) 28 else (currentTargetFrames + 8).coerceAtMost(18)
         if (bufferedDepth > maxAllowedDepth) {
             slots[nextReadSeq % capacity] = null
             nextReadSeq = (nextReadSeq + 1) and 0xFFFF
@@ -165,14 +150,14 @@ class JitterBuffer(
             slots[idx] = null
             nextReadSeq = (nextReadSeq + 1) and 0xFFFF
             if (pendingLost > 0) {
-                pendingLost = 0
+                commitPendingLoss()
             }
             consecutiveMissing = 0
             totalExpected++
             if (preset.adaptive && !isMusicStream) {
                 stableReads++
-                // Shrink slowly after 15.0s (750 frames) of 0-loss stability so bursty iOS tap cushions stay intact
-                if (stableReads >= 750 && currentTargetFrames > 3) {
+                // Shrink after 2.4 seconds (120 frames) of 0-loss stability, never below 40ms (2 frames)
+                if (stableReads >= 120 && currentTargetFrames > 2) {
                     currentTargetFrames--
                     stableReads = 0
                 }
@@ -187,14 +172,15 @@ class JitterBuffer(
         val newerPacketsQueued = seqDiff(highestSeenSeq, nextReadSeq) > 0
         consecutiveMissing++
         if (!newerPacketsQueued) {
-            // Tail stall: hold 360ms (18 frames) above iOS 256ms HFP tap cadence and KEEP nextReadSeq
-            // pinned so the next arriving burst never has its leading frames discarded as "late".
-            val rearmMissingLimit = if (isMusicStream) 25 else 18
+            // We are at the tail of the stream: could be talkspurt end (VOX closed) or jitter delay.
+            // Hold 220ms (11 frames) for voice so YouTube/Hotspot bursts do not wipe mid-sentence buffers.
+            val rearmMissingLimit = if (isMusicStream) 25 else 11
             if (consecutiveMissing >= rearmMissingLimit) {
                 rearmForNextTalkspurt()
                 return PopResult.Buffering
             }
             pendingLost++
+            nextReadSeq = (nextReadSeq + 1) and 0xFFFF
             return PopResult.Missing
         }
 
@@ -205,7 +191,7 @@ class JitterBuffer(
         totalExpected++
         totalLost++
         stableReads = 0
-        if (preset.adaptive && !isMusicStream && currentTargetFrames < 10) {
+        if (preset.adaptive && !isMusicStream && currentTargetFrames < 9) {
             currentTargetFrames++
         }
 
@@ -220,18 +206,15 @@ class JitterBuffer(
         }
     }
 
-    private fun commitPendingLoss(lostBurst: Int = pendingLost) {
-        if (lostBurst <= 0) {
-            pendingLost = 0
-            return
-        }
+    private fun commitPendingLoss() {
+        val lostBurst = pendingLost
         totalExpected += lostBurst
         totalLost += lostBurst
         pendingLost = 0
         stableReads = 0
-        if (preset.adaptive && !isMusicStream && currentTargetFrames < 10) {
+        if (preset.adaptive && !isMusicStream && currentTargetFrames < 9) {
             val step = if (lostBurst >= 3) 2 else 1
-            currentTargetFrames = (currentTargetFrames + step).coerceAtMost(10)
+            currentTargetFrames = (currentTargetFrames + step).coerceAtMost(9)
         }
     }
 

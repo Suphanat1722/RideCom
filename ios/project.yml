@@ -23,8 +23,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ridecom.app
-        MARKETING_VERSION: "1.3.2"
-        CURRENT_PROJECT_VERSION: "25"
+        MARKETING_VERSION: "1.3.3"
+        CURRENT_PROJECT_VERSION: "26"
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1"
         GENERATE_INFOPLIST_FILE: NO
@@ -34,8 +34,8 @@ targets:
       path: RideCom/Info.plist
       properties:
         CFBundleDisplayName: RideCom
-        CFBundleShortVersionString: "1.3.2"
-        CFBundleVersion: "25"
+        CFBundleShortVersionString: "1.3.3"
+        CFBundleVersion: "26"
         UILaunchScreen: {}
         UIRequiredDeviceCapabilities:
           - arm64

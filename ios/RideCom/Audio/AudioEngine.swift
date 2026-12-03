@@ -17,11 +17,8 @@ final class AudioEngine {
 
     private var sourceNode: AVAudioSourceNode?
     private var converter: AVAudioConverter?
-    private var captureGraphActive = false
-    private var activeVpEnabled = false
     private let captureLock = NSLock()
-    private var captureAccum: [Float] = [Float](repeating: 0, count: 8192)
-    private var captureAccumCount: Int = 0
+    private var captureAccum: [Float] = []
 
     // Render-thread ring buffer for exact 20ms frame pulling
     private let renderLock = NSLock()
@@ -31,8 +28,6 @@ final class AudioEngine {
     private var isRunning = false
     private var wasInterrupted = false
     private var recoveryWorkItem: DispatchWorkItem?
-    private var activeInputSampleRate: Double = 0
-    private var activeInputChannels: AVAudioChannelCount = 0
     private(set) var preferBluetooth = true
     private(set) var enableHardwareVp = false
     private(set) var currentRoute: AudioRouteKind = .speaker
@@ -67,8 +62,7 @@ final class AudioEngine {
         self.onRouteChanged = onRouteChanged
 
         captureLock.lock()
-        captureAccumCount = 0
-        converter = nil
+        captureAccum.removeAll(keepingCapacity: true)
         captureLock.unlock()
 
         renderLock.lock()
@@ -93,36 +87,9 @@ final class AudioEngine {
         // but disable it on headsets when WindDsp is active so speech isn't double-suppressed.
         let targetVp = enabled || isSpeaker
         if engine.inputNode.isVoiceProcessingEnabled != targetVp {
-            restartEngineGraphWithRecovery()
-        }
-    }
-
-    private func stopAndDetachEngineGraph(resetEngine: Bool = false) {
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        if let src = sourceNode {
-            engine.detach(src)
-            sourceNode = nil
-        }
-        if resetEngine {
-            engine.reset()
-        }
-        captureLock.lock()
-        converter = nil
-        captureGraphActive = false
-        activeVpEnabled = false
-        captureAccumCount = 0
-        captureLock.unlock()
-        activeInputSampleRate = 0
-        activeInputChannels = 0
-    }
-
-    private func restartEngineGraphWithRecovery() {
-        stopAndDetachEngineGraph()
-        do {
-            try startEngineGraph()
-        } catch {
-            scheduleAudioRecovery(delays: [0.25, 0.8, 2.0], fullReset: false)
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+            try? startEngineGraph()
         }
     }
 
@@ -130,12 +97,6 @@ final class AudioEngine {
         self.preferBluetooth = preferBluetooth
         do {
             try configureSession(preferBluetooth: preferBluetooth)
-            if isRunning {
-                let hwFmt = engine.inputNode.outputFormat(forBus: 0)
-                if !engine.isRunning || hwFmt.sampleRate != activeInputSampleRate || hwFmt.channelCount != activeInputChannels {
-                    restartEngineGraphWithRecovery()
-                }
-            }
             updateRouteState()
         } catch {
             // Keep running on current route
@@ -151,7 +112,18 @@ final class AudioEngine {
 
         NotificationCenter.default.removeObserver(self)
 
-        stopAndDetachEngineGraph(resetEngine: true)
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        if let src = sourceNode {
+            engine.detach(src)
+            sourceNode = nil
+        }
+        engine.reset()
+
+        captureLock.lock()
+        converter = nil
+        captureAccum.removeAll(keepingCapacity: false)
+        captureLock.unlock()
 
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
@@ -179,9 +151,7 @@ final class AudioEngine {
         let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
         let isSpeaker = outputs.contains(where: { $0.portType == .builtInSpeaker })
         // Only enable Apple VoiceProcessingIO when WindDsp is OFF or when on Built-In Speaker (for AEC)
-        let targetVp = enableHardwareVp || isSpeaker
-        try? inputNode.setVoiceProcessingEnabled(targetVp)
-        let vpActual = inputNode.isVoiceProcessingEnabled
+        try? inputNode.setVoiceProcessingEnabled(enableHardwareVp || isSpeaker)
 
         if let existing = sourceNode {
             engine.detach(existing)
@@ -210,14 +180,10 @@ final class AudioEngine {
         guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
             throw NSError(domain: "RideCom.AudioEngine", code: -2, userInfo: [NSLocalizedDescriptionKey: "Audio input route is temporarily unavailable"])
         }
-        activeInputSampleRate = hwFormat.sampleRate
-        activeInputChannels = hwFormat.channelCount
 
         captureLock.lock()
         converter = AVAudioConverter(from: hwFormat, to: canonicalFormat)
-        captureGraphActive = true
-        activeVpEnabled = vpActual
-        captureAccumCount = 0
+        captureAccum.removeAll(keepingCapacity: true)
         captureLock.unlock()
 
         let tapBufferSize = AVAudioFrameCount(max(256, Int(hwFormat.sampleRate * 0.02)))
@@ -269,94 +235,54 @@ final class AudioEngine {
     }
 
     private func handleCapturedBuffer(_ inputBuffer: AVAudioPCMBuffer) {
-        guard inputBuffer.format.sampleRate > 0, inputBuffer.frameLength > 0 else { return }
+        guard inputBuffer.format.sampleRate > 0 else { return }
 
         captureLock.lock()
-        guard captureGraphActive else {
+        guard let activeConverter = converter else {
             captureLock.unlock()
             return
         }
-        let preGain: Float = activeVpEnabled ? 1.0 : 1.65
-        let srcData: UnsafePointer<Float>
-        let count: Int
-        // Keeps the converted buffer alive while srcData points into it (ARC may otherwise free it early).
-        var convertedBuffer: AVAudioPCMBuffer?
 
-        if abs(inputBuffer.format.sampleRate - canonicalFormat.sampleRate) < 1.0 &&
-            inputBuffer.format.channelCount == canonicalFormat.channelCount,
-           let directPtr = inputBuffer.floatChannelData?[0] {
-            srcData = UnsafePointer(directPtr)
-            count = Int(inputBuffer.frameLength)
-        } else {
-            if converter == nil ||
-                converter?.inputFormat.sampleRate != inputBuffer.format.sampleRate ||
-                converter?.inputFormat.channelCount != inputBuffer.format.channelCount {
-                converter = AVAudioConverter(from: inputBuffer.format, to: canonicalFormat)
-            }
-            guard let activeConverter = converter else {
-                captureLock.unlock()
-                return
-            }
-
-            let ratio = canonicalFormat.sampleRate / inputBuffer.format.sampleRate
-            let expectedFrames = AVAudioFrameCount(ceil(Double(inputBuffer.frameLength) * ratio)) + 16
-            guard let outBuffer = AVAudioPCMBuffer(pcmFormat: canonicalFormat, frameCapacity: expectedFrames) else {
-                captureLock.unlock()
-                return
-            }
-
-            var error: NSError?
-            var consumed = false
-            activeConverter.convert(to: outBuffer, error: &error) { _, outStatus in
-                if consumed {
-                    outStatus.pointee = .noDataNow
-                    return nil
-                }
-                consumed = true
-                outStatus.pointee = .haveData
-                return inputBuffer
-            }
-
-            guard error == nil, let channelData = outBuffer.floatChannelData?[0] else {
-                captureLock.unlock()
-                return
-            }
-            let outCount = Int(outBuffer.frameLength)
-            guard outCount > 0 else {
-                captureLock.unlock()
-                return
-            }
-            srcData = UnsafePointer(channelData)
-            count = outCount
-            convertedBuffer = outBuffer
+        let ratio = canonicalFormat.sampleRate / inputBuffer.format.sampleRate
+        let expectedFrames = AVAudioFrameCount(ceil(Double(inputBuffer.frameLength) * ratio)) + 16
+        guard let outBuffer = AVAudioPCMBuffer(pcmFormat: canonicalFormat, frameCapacity: expectedFrames) else {
+            captureLock.unlock()
+            return
         }
 
-        if captureAccumCount + count > captureAccum.count {
-            captureAccum.append(contentsOf: repeatElement(0, count: (captureAccumCount + count) - captureAccum.count))
-        }
-        withExtendedLifetime(convertedBuffer) {
-            for i in 0..<count {
-                captureAccum[captureAccumCount + i] = max(-1.0, min(1.0, srcData[i] * preGain))
+        var error: NSError?
+        var consumed = false
+        activeConverter.convert(to: outBuffer, error: &error) { _, outStatus in
+            if consumed {
+                outStatus.pointee = .noDataNow
+                return nil
             }
+            consumed = true
+            outStatus.pointee = .haveData
+            return inputBuffer
         }
-        captureAccumCount += count
+
+        guard error == nil, let channelData = outBuffer.floatChannelData?[0] else {
+            captureLock.unlock()
+            return
+        }
+        let count = Int(outBuffer.frameLength)
+        guard count > 0 else {
+            captureLock.unlock()
+            return
+        }
+
+        captureAccum.append(contentsOf: UnsafeBufferPointer(start: channelData, count: count))
 
         let frameLen = RideComProtocol.frameSamples
-        while captureAccumCount >= frameLen {
-            guard captureGraphActive else { break }
+        while captureAccum.count >= frameLen {
             captureFrameBuffer.frameLength = AVAudioFrameCount(frameLen)
             if let dst = captureFrameBuffer.floatChannelData?[0] {
                 captureAccum.withUnsafeBufferPointer { src in
                     dst.update(from: src.baseAddress!, count: frameLen)
                 }
             }
-            let rem = captureAccumCount - frameLen
-            if rem > 0 {
-                for j in 0..<rem {
-                    captureAccum[j] = captureAccum[frameLen + j]
-                }
-            }
-            captureAccumCount = rem
+            captureAccum.removeFirst(frameLen)
             captureLock.unlock()
             onCaptureFrame?(captureFrameBuffer)
             captureLock.lock()
@@ -425,11 +351,14 @@ final class AudioEngine {
             guard let self = self, self.isRunning, !self.wasInterrupted else { return }
             do {
                 if fullReset {
-                    self.stopAndDetachEngineGraph(resetEngine: true)
+                    self.engine.inputNode.removeTap(onBus: 0)
+                    self.engine.stop()
+                    self.engine.reset()
                 }
                 try self.configureSession(preferBluetooth: self.preferBluetooth)
                 if !self.engine.isRunning {
-                    self.stopAndDetachEngineGraph()
+                    self.engine.inputNode.removeTap(onBus: 0)
+                    self.engine.stop()
                     try self.startEngineGraph()
                 }
                 self.updateRouteState()
@@ -448,18 +377,15 @@ final class AudioEngine {
         guard let info = notification.userInfo,
               let reasonVal = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
               let reason = AVAudioSession.RouteChangeReason(rawValue: reasonVal),
-              reason == .newDeviceAvailable || reason == .oldDeviceUnavailable || reason == .override || reason == .categoryChange else {
+              reason == .newDeviceAvailable || reason == .oldDeviceUnavailable else {
             return
         }
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.isRunning else { return }
-            let hwFmt = self.engine.inputNode.outputFormat(forBus: 0)
-            let validNewFmt = hwFmt.sampleRate > 0 && hwFmt.channelCount > 0
-            let formatChanged = validNewFmt && (hwFmt.sampleRate != self.activeInputSampleRate || hwFmt.channelCount != self.activeInputChannels)
-            if reason == .newDeviceAvailable || reason == .oldDeviceUnavailable || !self.engine.isRunning || formatChanged {
-                self.restartEngineGraphWithRecovery()
-            }
+            self.engine.inputNode.removeTap(onBus: 0)
+            self.engine.stop()
+            try? self.startEngineGraph()
             self.updateRouteState()
         }
     }

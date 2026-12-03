@@ -15,6 +15,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -85,6 +86,7 @@ class IntercomService : Service() {
     private class MusicTxTask(val pcm: ShortArray?)
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private var passiveWifiCallback: ConnectivityManager.NetworkCallback? = null
 
     private val musicTxQueue = ArrayBlockingQueue<MusicTxTask>(16)
@@ -834,6 +836,7 @@ class IntercomService : Service() {
         _state.update { it.copy(preferBluetooth = nextBt, audioRoute = route) }
     }
 
+    @Suppress("DEPRECATION")
     private fun acquireLocks() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RideCom::IntercomWakeLock")
@@ -841,6 +844,17 @@ class IntercomService : Service() {
                 setReferenceCounted(false)
                 acquire()
             }
+
+        // Keep Android wlan0 receiver awake in Active Mode (prevent 802.11 Power-Save DTIM buffering
+        // while silently listening to incoming voice packets from iPhone Personal Hotspot).
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "RideCom::HotspotKeepAliveWifiLock")
+                .apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+        } catch (_: Throwable) {}
 
         // Strictly passive Wi-Fi observer (never calls requestNetwork or bindSocket) so if OEM Wi-Fi
         // briefly drops and re-associates, RideCom rebinds its UDP socket and reconnects in <250ms.
@@ -879,6 +893,8 @@ class IntercomService : Service() {
             } catch (_: Throwable) {}
         }
         passiveWifiCallback = null
+        try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (_: Throwable) {}
+        wifiLock = null
         try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Throwable) {}
         wakeLock = null
     }

@@ -180,7 +180,7 @@ private:
         if (e0 < 1e-8) return 0.0f;
 
         float bestCorr = 0.0f;
-        const int maxLag = std::min(96, decLen - 16);
+        const int maxLag = std::min(72, decLen - 16);
         for (int lag = 22; lag <= maxLag; ++lag) {
             double sum = 0.0, e1 = 0.0, e2 = 0.0;
             const int len = decLen - lag;
@@ -243,9 +243,6 @@ private:
             }
         }
 
-        const bool quietAmbient = (floorInitialized_ && noiseFloorDb_ <= -44.0f && lastSubToFiltRatio_ < 8.0f);
-        const bool quietChunkVoice = (quietAmbient && currentMacroSnrDb_ >= 5.5f &&
-                                      (currentPitchCorr_ >= 0.35f || maxHopSnr_ >= 2.3f));
         const bool closedVowelChunk = (currentInputBandDb_ >= -28.0f &&
                                        lastSubToFiltRatio_ < 28.0f &&
                                        currentMacroSnrDb_ >= 9.5f &&
@@ -256,12 +253,12 @@ private:
         const float peakScore = std::clamp((static_cast<float>(maxSmoothPeaks_) - 1.0f) / 2.5f, 0.0f, 1.0f);
         const float snrScore = std::clamp((maxHopSnr_ - 2.0f) / 3.5f, 0.0f, 1.0f);
         float tiltScore = std::clamp((maxHiToLow_ - 0.14f) / 0.32f, 0.0f, 1.0f);
-        if (closedVowelChunk || quietChunkVoice) {
+        if (closedVowelChunk) {
             tiltScore = std::max(tiltScore, 0.78f);
         }
         float rawConf = pitchScore * tiltScore * (0.50f * peakScore + 0.50f * snrScore);
         if ((currentPitchCorr_ >= 0.55f && maxSmoothPeaks_ >= 2 && maxHopSnr_ >= 3.0f && maxHiToLow_ >= 0.22f) ||
-            closedVowelChunk || quietChunkVoice) {
+            closedVowelChunk) {
             rawConf = std::max(rawConf, 0.78f);
         }
         rawConf = std::clamp(rawConf, 0.0f, 1.0f);
@@ -270,8 +267,7 @@ private:
         float speechConf = smoothedSpeechConf_;
         const bool isSpeech = (speechConf >= 0.44f) || (speechHoldHops_ > 0);
 
-        const float nonSpeechFloor = (mode_ == WindMode::OFF || quietAmbient) ? 0.68f : 0.34f;
-        const float targetGain = isSpeech ? 1.0f : nonSpeechFloor;
+        const float targetGain = isSpeech ? 1.0f : 0.34f;
         const float gainAlpha = (targetGain > smoothedOutGain_) ? 0.12f : 0.006f;
 
         for (int i = 0; i < n; ++i) {
@@ -411,7 +407,7 @@ private:
             if (k <= 43 && smoothPsd_[k] > smoothPsd_[k - 1] && smoothPsd_[k] > smoothPsd_[k + 1]) {
                 const float valley = 0.5f * (std::min(smoothPsd_[k - 2], smoothPsd_[k - 1]) +
                                              std::min(smoothPsd_[k + 1], smoothPsd_[k + 2]));
-                if (smoothPsd_[k] > 1.65f * valley && smoothPsd_[k] > 2.1f * noisePsd_[k]) {
+                if (smoothPsd_[k] > 2.1f * valley && smoothPsd_[k] > 2.3f * noisePsd_[k]) {
                     smoothPeaks++;
                 }
             }
@@ -428,9 +424,6 @@ private:
         if (hiToLow > maxHiToLow_) maxHiToLow_ = hiToLow;
         if (smoothPeaks > maxSmoothPeaks_) maxSmoothPeaks_ = smoothPeaks;
 
-        const bool quietAmbient = (floorInitialized_ && noiseFloorDb_ <= -44.0f && lastSubToFiltRatio_ < 8.0f);
-        const bool quietHopVoice = (quietAmbient && currentMacroSnrDb_ >= 5.5f &&
-                                    (currentPitchCorr_ >= 0.35f || hiSnr >= 2.3f));
         const bool closedVowelVoice = (currentInputBandDb_ >= -28.0f &&
                                        lastSubToFiltRatio_ < 28.0f &&
                                        currentMacroSnrDb_ >= 9.5f &&
@@ -441,7 +434,7 @@ private:
         const bool rawHopSpeech = (currentSignalPresent_ && initHops_ >= 4 &&
                                    ((currentPitchCorr_ >= 0.42f && smoothPeaks >= 2 &&
                                      hiSnr >= reqHiSnr && hiToLow >= 0.13f) ||
-                                    closedVowelVoice || quietHopVoice));
+                                    closedVowelVoice));
         if (rawHopSpeech) {
             speechHoldHops_ = 30; // 240ms hold
         } else if (speechHoldHops_ > 0) {
@@ -449,14 +442,10 @@ private:
         }
         const bool inSpeechState = (speechHoldHops_ > 0);
 
-        float spMin = (mode_ == WindMode::OFF) ? 0.35f : ((mode_ == WindMode::HIGHWAY) ? 0.16f : 0.22f);
+        const float spMin = (mode_ == WindMode::OFF) ? 0.35f : ((mode_ == WindMode::HIGHWAY) ? 0.16f : 0.22f);
         const float nsMin = (mode_ == WindMode::OFF) ? 0.20f : ((mode_ == WindMode::HIGHWAY) ? 0.025f : 0.04f);
-        float spOver = (mode_ == WindMode::OFF) ? 1.00f : ((mode_ == WindMode::HIGHWAY) ? 1.38f : 1.12f);
+        const float spOver = (mode_ == WindMode::OFF) ? 1.00f : ((mode_ == WindMode::HIGHWAY) ? 1.38f : 1.12f);
         const float nsOver = (mode_ == WindMode::OFF) ? 1.25f : ((mode_ == WindMode::HIGHWAY) ? 2.75f : 2.25f);
-        if (mode_ != WindMode::OFF && quietAmbient) {
-            spMin = std::max(spMin, 0.35f);
-            spOver = std::min(spOver, 1.00f);
-        }
 
         for (int k = 0; k < kHalfBins; ++k) {
             const float psd = psdArr[k];

@@ -10,7 +10,7 @@ package com.ridecom.audio
  */
 class VoxGate(
     @Volatile var thresholdDb: Float = -46f,
-    @Volatile var hangoverMs: Long = 340L
+    @Volatile var hangoverMs: Long = 280L
 ) {
     @Volatile
     var lastLevelDb: Float = -90f
@@ -74,18 +74,15 @@ class VoxGate(
         }
 
         val activeThreshold = effectiveThresholdDb(windMode, noiseFloorDb, remoteSpeaking)
-        val quietAmbient = noiseFloorDb <= -45f
         val hasVoiceStructure = when (windMode) {
             WindMode.OFF -> true
-            WindMode.CRUISE, WindMode.HIGHWAY -> speechConfidence >= (if (quietAmbient) 0.22f else 0.38f)
+            WindMode.CRUISE, WindMode.HIGHWAY -> speechConfidence >= 0.45f
         }
-        val requiredOnsetFrames = if (windMode == WindMode.OFF || quietAmbient) 2 else 3
+        val requiredOnsetFrames = if (windMode == WindMode.OFF) 2 else 3
 
         if (currentlyOpen) {
-            val sustainMargin = if (quietAmbient) 3.0f else 2.5f
-            val minSustainConf = if (quietAmbient) 0.14f else 0.22f
-            val sustain = filteredDb >= (activeThreshold - sustainMargin) &&
-                (windMode == WindMode.OFF || speechConfidence >= minSustainConf)
+            val sustain = filteredDb >= (activeThreshold - 2.5f) &&
+                (windMode == WindMode.OFF || speechConfidence >= 0.26f)
             if (sustain) {
                 lastOpenTimeMs = nowMs
                 return true
